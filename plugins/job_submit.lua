@@ -57,6 +57,7 @@ highmem = {
 	min_mem_per_node=204800,	-- Minimum memory per node in MB for batch jobs
 	interactive_min_mem_per_node=131072,	-- Minimum memory per node in MB for interactive sessions (OpenOnDemand, salloc)
 	cores_per_node=160,		-- Cores per node (used to derive minimum memory per CPU)
+	suggest_mem_per_cpu=14336,	-- MB per core above which a c job is suggested to use m: geometric mean of c3 (about 3.9 GB/core) and m3 (about 49 GB/core)
 }
 
 -- Interactive sessions (OpenOnDemand, salloc, srun --pty)
@@ -368,7 +369,6 @@ end
 -- Warn if a single-node job on the regular compute partition requests a high memory/core ratio
 -- and enough memory per node to be accepted on the high-memory partition
 function check_memory (job_desc, part_list, submit_uid, log_prefix)
-	local good_mem_core_ratio = 5000	-- MB per core considered a normal request
 	-- Only applies to the regular compute partition
 	if find_partition(job_desc, part_list, "c") == nil or job_desc.shared == 0 then
 		return slurm.SUCCESS
@@ -384,7 +384,7 @@ function check_memory (job_desc, part_list, submit_uid, log_prefix)
 	if job_desc.min_mem_per_cpu ~= nil then
 		mem_per_core = job_desc.min_mem_per_cpu
 	end
-	if mem_per_core <= 2 * good_mem_core_ratio then
+	if mem_per_core <= highmem.suggest_mem_per_cpu then
 		return slurm.SUCCESS
 	end
 	if mem_per_core * job_desc.min_cpus < highmem_min_mem_per_node(job_desc) then

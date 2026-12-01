@@ -118,6 +118,8 @@ suggestion("batch on c with 1 CPU and 250G suggests m",
 	job{ partition = "c", min_mem_per_node = 250 * G }, SUGGESTS_M)
 suggestion("batch on c with 8 CPUs and 30G per CPU suggests m",
 	job{ partition = "c", min_cpus = 8, min_mem_per_cpu = 30 * G }, SUGGESTS_M)
+suggestion("batch on c with 20 CPUs and 240G does not suggest m",
+	job{ partition = "c", min_cpus = 20, min_mem_per_node = 240 * G }, NO_SUGGESTION)
 suggestion("salloc on c with 1 CPU and 150G suggests m",
 	job{ partition = "c", script = "", min_mem_per_node = 150 * G }, SUGGESTS_M)
 
