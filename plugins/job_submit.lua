@@ -331,7 +331,7 @@ end
 function check_big_memory (job_desc, part_list, submit_uid, log_prefix)
 	local min_mem_per_node = highmem_min_mem_per_node(job_desc)
 	local min_mem_per_cpu = min_mem_per_node / highmem.cores_per_node
-	local usage_page="https://docs.vbc.ac.at/books/scientific-computing/chapter/cbenext"
+	local usage_page="https://docs.vbc.ac.at/research-computing/cbe/cluster-resources/#submission-rules"
 	-- This check applies to jobs that may run in the high-memory partition (return otherwise)
 	local part = find_partition(job_desc, part_list, highmem.partition)
 	if part == nil or job_desc.shared == 0 then
