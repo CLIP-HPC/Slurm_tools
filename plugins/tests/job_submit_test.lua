@@ -93,6 +93,34 @@ check("OOD RStudio on m with 64G is rejected",
 check("salloc on m with 128G is accepted",
 	job{ partition = "m", script = "", min_mem_per_node = 128 * G }, OK, { qos = "interactive" })
 
+-- Partition c: suggest m only when the job requests at least the m memory floor
+local SUGGESTS_M, NO_SUGGESTION = "suggests m", "no suggestion"
+local function suggestion (name, j, want)
+	count = count + 1
+	messages = {}
+	slurm_job_submit(j, part_list, 1000)
+	local got = NO_SUGGESTION
+	for i, m in ipairs(messages) do
+		if m:find("'m' partition", 1, true) then
+			got = SUGGESTS_M
+		end
+	end
+	if got ~= want then
+		failures = failures + 1
+		print(string.format("FAIL %s: %s", name, got))
+		return
+	end
+	print("ok   " .. name)
+end
+suggestion("batch on c with 1 CPU and 40G does not suggest m",
+	job{ partition = "c", min_mem_per_node = 40 * G }, NO_SUGGESTION)
+suggestion("batch on c with 1 CPU and 250G suggests m",
+	job{ partition = "c", min_mem_per_node = 250 * G }, SUGGESTS_M)
+suggestion("batch on c with 8 CPUs and 30G per CPU suggests m",
+	job{ partition = "c", min_cpus = 8, min_mem_per_cpu = 30 * G }, SUGGESTS_M)
+suggestion("salloc on c with 1 CPU and 150G suggests m",
+	job{ partition = "c", script = "", min_mem_per_node = 150 * G }, SUGGESTS_M)
+
 -- salloc and srun without a batch script default to the interactive QOS
 check("salloc without --qos gets interactive", job{ partition = "c", script = "" }, OK,
 	{ qos = "interactive", reservation = "interactive" })
