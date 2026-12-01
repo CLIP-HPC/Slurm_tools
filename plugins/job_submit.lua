@@ -319,12 +319,17 @@ function forbid_reserved_name (job_desc, part_list, submit_uid, log_prefix)
 	end
 end
 
+-- Minimum memory per node in MB that a job must request on the high-memory partition
+function highmem_min_mem_per_node (job_desc)
+	if job_desc.qos == interactive.qos then
+		return highmem.interactive_min_mem_per_node
+	end
+	return highmem.min_mem_per_node
+end
+
 -- Check usage of big-memory nodes using --mem=xxx etc.
 function check_big_memory (job_desc, part_list, submit_uid, log_prefix)
-	local min_mem_per_node = highmem.min_mem_per_node
-	if job_desc.qos == interactive.qos then
-		min_mem_per_node = highmem.interactive_min_mem_per_node
-	end
+	local min_mem_per_node = highmem_min_mem_per_node(job_desc)
 	local min_mem_per_cpu = min_mem_per_node / highmem.cores_per_node
 	local usage_page="https://docs.vbc.ac.at/books/scientific-computing/chapter/cbenext"
 	-- This check applies to jobs that may run in the high-memory partition (return otherwise)
@@ -361,6 +366,7 @@ function check_big_memory (job_desc, part_list, submit_uid, log_prefix)
 end
 
 -- Warn if a single-node job on the regular compute partition requests a high memory/core ratio
+-- and enough memory per node to be accepted on the high-memory partition
 function check_memory (job_desc, part_list, submit_uid, log_prefix)
 	local good_mem_core_ratio = 5000	-- MB per core considered a normal request
 	-- Only applies to the regular compute partition
@@ -378,9 +384,14 @@ function check_memory (job_desc, part_list, submit_uid, log_prefix)
 	if job_desc.min_mem_per_cpu ~= nil then
 		mem_per_core = job_desc.min_mem_per_cpu
 	end
-	if mem_per_core > 2 * good_mem_core_ratio then
-		slurm.log_user("WARNING: Job requested a high memory/core ratio (%s MB/core). Consider submitting to the 'm' partition for faster scheduling and better resource utilization!", mem_per_core)
+	if mem_per_core <= 2 * good_mem_core_ratio then
+		return slurm.SUCCESS
 	end
+	if mem_per_core * job_desc.min_cpus < highmem_min_mem_per_node(job_desc) then
+		return slurm.SUCCESS
+	end
+
+	slurm.log_user("WARNING: Job requested a high memory/core ratio (%s MB/core). Consider submitting to the 'm' partition for faster scheduling and better resource utilization!", mem_per_core)
 	return slurm.SUCCESS
 end
 
