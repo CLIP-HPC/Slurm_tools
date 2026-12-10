@@ -10,7 +10,7 @@ accountingtools=slurmacct/slurmacct slurmacct/jobacctstats slurmacct/topreports 
 slurmaccounttools=slurmaccounts/slurmaccounts slurmaccounts/slurmusersettings slurmaccounts/updateuserlimits slurmaccounts/slurmusertable \
 		  slurmaccounts/showusertres slurmaccounts/showrecentusers slurmaccounts/showdeletedusers
 
-jobtools=jobs/joblist jobs/psjob jobs/showjob jobs/showjobreasons jobs/jobinfo jobs/jobeff
+jobtools=jobs/joblist jobs/psjob jobs/showjob jobs/showjobreasons jobs/jobinfo jobs/jobeff jobs/jobeff2
 job_admintools=jobs/jobnice jobs/jobqos jobs/jobtimelimit jobs/notifybadjob jobs/sbadjobs jobs/schedjobs jobs/sratelimit jobs/warn_maxjobs
 
 nodetools=nodes/psnode nodes/shownode nodes/showevents nodes/showpower nodes/showpower_nvidia

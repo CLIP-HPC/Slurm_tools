@@ -1,157 +1,274 @@
 #!/usr/bin/env bash
 
 # Make Slurm cluster usage statistics for specified periods, using slurmacct
-
-# Command usage:
-function usage()
-{
-        cat <<EOF
-Usage: $0 [-m monthyear] | -Y yyyy ] [-r report-prefix] [-h]
-where:
-        -m: Select periods: month and year (like "november2024"), see slurmacct
-	    Default periods: last-month, current-month, current-week, and current-year 
-	-Y: Select an entire year yyyy (like 2025)
-	-r: Report name prefix (Default PREFIX=/tmp/Top)
-        -h: Print this help information
-EOF
-}
-
 # Author:       Ole.H.Nielsen@fysik.dtu.dk
 # Homepage: https://github.com/OleHolmNielsen/Slurm_tools/
 
-# CONFIGURE THIS: 
+function usage()
+{
+	cat <<EOF
+Usage: $0 [-m monthyear | -Y yyyy] [-r report-prefix] [-h]
+where:
+	-m: Select periods: month and year (like "november2024"), see slurmacct
+	    Default periods: last-month, current-month, last-week, and current-year
+	-Y: Select an entire year yyyy (like 2025)
+	-r: Report name prefix (Default PREFIX=/tmp/Top)
+	-h: Print this help information
+EOF
+}
+
+# CONFIGURE THIS:
 # Directory name and report file name prefix:
 # PREFIX=<top-directory-name>/Top
-# Partion list: overlapping partitions are comma-separated so they will be reported together
 PREFIX=/tmp/Top
-# Partion list: overlapping partitions are comma-separated so they will be reported together
-partitionlist="xeon24el8,xeon24el8_512,xeon24el8_test,xeon24 xeon32_4096,xeon32_week xeon40el8,xeon40el8_768,xeon40el8_clx,xeon40 xeon56,xeon56cmr sm3090el8,sm3090el8_768,sm3090_devel,sm3090 epyc96 a100,a100_week h200,h200_week"
+
+# Partition list: overlapping partitions are comma-separated so they will be reported together
+# IMPORTANT: The partitions in the list may include historical partitions which were used
+# in the past but have now been renamed or even deleted as the Slurm cluster gets upgraded.
+# However, the Slurm database may still contain such historical partitions,
+# and our reports should include these also in order to print accurate reports.
+partitionlist=(
+	xeon24el8,xeon24el8_512,xeon24el8_test,xeon24el9,xeon24el9_512,xeon24el9_test,xeon24
+	xeon32_4096,xeon32_week,xeon32el9,xeon32el9_week
+	xeon40el8,xeon40el8_768,xeon40el9,xeon40el9_768,xeon40
+	xeon56,xeon56el9
+	sm3090el8,sm3090el8_768,sm3090el8_devel,sm3090el9,sm3090el9_768,sm3090el9_devel,sm3090
+	epyc96,epyc96el9
+	a100,a100_week,a100el9,a100el9_week
+	h200,h200el9
+)
 # END CONFIGURE
 
-# Default periods: last-month ("") current-month (-c) current-week (-w) current-year (-y)
-periods="Default -c -w -y"
+# Default periods
+periods=(last-month current-month last-week current-year)
 # A separator line
 line="--------------------------------------------------------------------------------"
 
 export PATH=$PATH:/usr/local/bin:/usr/local/sbin
-export TIMEFORMAT=' - Time: %R seconds'
 
 # Process options
-while getopts "m:Y:r:h" options; do
-        case $options in
-                m )     periods="-m"
-			monthyear="$OPTARG"
-                        ;;
-                Y )     periods="-Y"
-			selectyear="$OPTARG"
-			if [[ $selectyear -lt 2010 || $selectyear -gt 2040 ]]
+while getopts "m:Y:r:h" option; do
+	case $option in
+		m )	monthyear="$OPTARG"
+			if ! date -d "1$monthyear" > /dev/null
+			then
+				usage
+				exit 1
+			fi
+			periods=(month)
+			;;
+		Y )	selectyear="$OPTARG"
+			if [[ ! "$selectyear" =~ ^[0-9]{4}$ ]] || (( selectyear < 2010 || selectyear > 2040 ))
 			then
 				echo "Please select a year in the range 2010..2040"
 				usage
 				exit 1
 			fi
-                        ;;
-		r )     export PREFIX="$OPTARG"
-                        ;;
-                h|? ) usage
-                        exit 1;;
-                * ) usage
-                        exit 1;;
-        esac
+			periods=(year)
+			;;
+		r )	PREFIX="$OPTARG"
+			;;
+		h )	usage
+			exit 0
+			;;
+		* )	usage
+			exit 1
+			;;
+	esac
 done
 shift $((OPTIND-1))
 
-SYSTEMNAME=`scontrol show config | grep ClusterName | awk '{print $3}'`
+# Check if any partition in the comma-separated list $1 has GPU TRES resources.
+# Return 0 if GPUs were found, 1 if not, and 2 if none of the partitions exist
+# in the current Slurm configuration (historical partitions only), so GPUs could not be checked.
+function has_gpus()
+{
+	local p config found=0
+	for p in ${1//,/ }
+	do
+		config=$(scontrol show partition "$p" 2> /dev/null) || continue
+		found=1
+		if grep TRES <<< "$config" | grep -q gres/gpu
+		then
+			return 0
+		fi
+	done
+	if [[ -n "$1" ]] && (( found == 0 ))
+	then
+		return 2
+	fi
+	return 1
+}
+
+# The current time in microseconds
+function now_us()
+{
+	date +%s%6N
+}
+
+# Format a time interval of $1 microseconds as seconds with 3 decimals
+function seconds()
+{
+	printf "%d.%03d" $(( $1 / 1000000 )) $(( $1 / 1000 % 1000 ))
+}
+
+# Format a time interval of $1 microseconds as hours, minutes and seconds
+function hms()
+{
+	local s=$(( $1 / 1000000 ))
+	printf "%dh %02dm %02ds" $(( s / 3600 )) $(( s / 60 % 60 )) $(( s % 60 ))
+}
+
+# Statistics for the summary
+nreports=0
+unchecked_gpus=()	# Partition groups that could not be checked for GPUs
+report_files=()		# Report files created
+report_times=()		# Lines "microseconds|description" for each report
+period_times=()		# Lines "description|microseconds" for each period
+
+# Run one slurmacct report: $1 is the report title, the remaining arguments are slurmacct options.
+# The first report for a partition creates a new report file, the following reports are appended to it.
+function run_report()
+{
+	local description="$1 report for $partition_description"
+	shift
+	local start output status elapsed
+	echo
+	echo "$description"
+	start=$(now_us)
+	output=$(slurmacct "${header_opts[@]}" "$@" "${partition_opts[@]}" "${period_opts[@]}" -r "$report_prefix")
+	status=$?
+	elapsed=$(( $(now_us) - start ))
+	echo "$output"
+	echo " - Time: $(seconds $elapsed) seconds"
+	header_opts=(-n)
+
+	if (( status != 0 ))
+	then
+		# Most likely the Slurm database is not responding: Stop now rather than
+		# continue making reports with missing or bad data
+		echo "ERROR: slurmacct failed with exit code $status for the $description, $period_description" >&2
+		echo "ERROR: Stopping topreports now (the reports generated so far are: ${report_files[*]:-none})" >&2
+		exit 1
+	fi
+	(( nreports++ ))
+	report_times+=("$elapsed|$description, $period_description")
+	file=$(sed -n 's/^Report generated to file //p' <<< "$output")
+	if [[ -n "$file" ]]
+	then
+		report_files+=("$file")
+	fi
+}
+
+clustername=$(scontrol show config | awk '/^ClusterName/ {print $3}')
+start_date=$(date "+%F %T")
+start_time=$(now_us)
 
 cat <<EOF
-$line"
+$line
 
-Cluster $SYSTEMNAME usage statistics
+Cluster $clustername usage statistics
  - Report prefix: $PREFIX
 
 EOF
 
-# The empty string selects the default period (last month) in slurmacct
-for period in $periods
+for period in "${periods[@]}"
 do
-	pp="$period"		# Period argument $pp to slurmacct
-	ppnice="$period"	# Nice string for printing
-	if [[ "$period" == "Default" ]]
-	then
-		pp=""
-		ppnice="Last month"
-	elif [[ "$period" == "-c" ]]
-	then
-		ppnice="Current month"
-	elif [[ "$period" == "-w" ]]
-	then
-		ppnice="Current week"
-	elif [[ "$period" == "-y" ]]
-	then
-		ppnice="Current year"
-	elif [[ "$period" == "-m" ]]
-	then
-		pp="-m $monthyear"
-		ppnice="The month/year $monthyear"
-	elif [[ "$period" == "-Y" ]]
-	then
-		pp="-Y $selectyear"
-		ppnice="The year $selectyear"
-	fi
-	# Adding the empty string "" selects all partitions in the cluster:
-	for p in "" $partitionlist
+	case $period in
+		last-month )	period_opts=();			period_description="Last month" ;;
+		current-month )	period_opts=(-c);		period_description="Current month" ;;
+		last-week )	period_opts=(-w);		period_description="Last week" ;;
+		current-year )	period_opts=(-y);		period_description="Current year" ;;
+		month )		period_opts=(-m "$monthyear");	period_description="The month/year $monthyear" ;;
+		year )		period_opts=(-Y "$selectyear");	period_description="The year $selectyear" ;;
+	esac
+	period_start=$(now_us)
+	# The empty string "" selects all partitions in the cluster
+	for partitions in "" "${partitionlist[@]}"
 	do
-		TRESGPU=0
-		displaypart="partition=$p"
-		if [[ "$p" == "" ]]
+		if [[ -z "$partitions" ]]
 		then
-			name="."
-			partition=""
-			displaypart="ALL partitions"
+			partition_opts=()
+			partition_description="ALL partitions"
+			report_prefix="$PREFIX."
 		else
-			name=`echo $p | cut -f1 -d,`	# Select first field in a,b,...
-			name=."$name."
-			partition="-p $p"
-			# Determine if one or more partitions in the list $p has TRES GPU resources
-			for i in ${p//,/ }	# Split $p into separate words
-			do
-				if [[ "`scontrol show partitions $i | grep TRES | grep gres/gpu`" != "" ]]
-				then
-					TRESGPU=1
-				fi
-			done
+			partition_opts=(-p "$partitions")
+			partition_description="partition=$partitions"
+			# Name the report after the first partition in the list
+			report_prefix="$PREFIX.${partitions%%,*}."
 		fi
-		cat << EOF
+		cat <<EOF
 $line
-	
-Generating reports for $displaypart (report name=$name) during period: $ppnice
-	
+
+Generating reports for $partition_description (report name=$report_prefix) during period: $period_description
+
 $line
 EOF
-
-		header=""	# If $header is empty a new report will be generated
-		if [[ $TRESGPU == 1 ]]
+		header_opts=()
+		file=""		# Set by run_report when the report file is created
+		has_gpus "$partitions"
+		gpu_status=$?
+		if (( gpu_status == 0 ))
 		then
-			echo
-			echo "PARENT GROUP TRES GPU report for $displaypart"
-			time slurmacct -P $header -T $partition $pp -r $PREFIX$name	# TRES GPU Group report
-			header="-n"	# No header will append to the next report
-			echo
-			echo "GROUP TRES GPU report for $displaypart"
-			time slurmacct -G $header -T $partition $pp -r $PREFIX$name	# TRES GPU Group report
-			echo
-			echo "USER TRES GPU report for $displaypart"
-			time slurmacct $header -T $partition $pp -r $PREFIX$name	# TRES GPU report
+			run_report "PARENT ACCOUNT TRES GPU" -P -T
+			run_report "ACCOUNT TRES GPU" -G -T
+			run_report "USER TRES GPU" -T
 		fi
-		echo
-		echo "PARENT GROUP CPUs report for $displaypart"
-		time slurmacct -P $header -C $partition $pp -r $PREFIX$name	# Group report
-		header="-n"	# No header will append to the next report
-		echo
-		echo "GROUP CPUs report for $displaypart"
-		time slurmacct -G $header -C $partition $pp -r $PREFIX$name	# Group report
-		echo
-		echo "USER CPUs report for $displaypart"
-		time slurmacct $header -C $partition $pp -r $PREFIX$name	# Append user report
+		run_report "PARENT ACCOUNT CPUs" -P -C
+		run_report "ACCOUNT CPUs" -G -C
+		run_report "USER CPUs" -C
+		if (( gpu_status == 2 ))
+		then
+			# Historical partitions only: Insert a warning at the top of the report file
+			warning="WARNING: None of the partitions $partitions exist in the current Slurm configuration, so they were not checked for GPUs, and no GPU reports were made"
+			echo
+			echo "$warning"
+			unchecked_gpus+=("$partitions")
+			if [[ -n "$file" ]]
+			then
+				sed -i "1i $warning\\n" "$file"
+			fi
+		fi
 	done
+	period_times+=("$period_description|$(( $(now_us) - period_start ))")
 done
+
+#####################################################################################
+# Print a summary
+
+total_time=$(( $(now_us) - start_time ))
+cat <<EOF
+$line
+
+Summary of cluster $clustername usage statistics
+ - Started:     $start_date
+ - Finished:    $(date "+%F %T")
+ - Total time:  $(seconds $total_time) seconds ($(hms $total_time))
+ - Reports:     $nreports slurmacct reports in ${#report_files[@]} report files
+ - Average:     $(seconds $(( total_time / (nreports > 0 ? nreports : 1) ))) seconds per report
+
+Time per period:
+EOF
+for p in "${period_times[@]}"
+do
+	printf "  %10s seconds  %s\n" "$(seconds "${p##*|}")" "${p%%|*}"
+done
+
+echo
+echo "Slowest reports:"
+printf "%s\n" "${report_times[@]}" | sort -t'|' -k1,1nr | head -5 | while IFS='|' read -r us description
+do
+	printf "  %10s seconds  %s\n" "$(seconds "$us")" "$description"
+done
+
+if (( ${#unchecked_gpus[@]} > 0 ))
+then
+	echo
+	echo "Historical partitions not in the current Slurm configuration (not checked for GPUs, no GPU reports made):"
+	printf "  %s\n" "${unchecked_gpus[@]}"
+fi
+
+echo
+echo "Report files:"
+printf "  %s\n" "${report_files[@]}"
+echo "$line"

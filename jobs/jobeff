@@ -1,690 +1,394 @@
-#!/usr/bin/env python3
-
-"""
-jobeff
-
-View job efficiency information
-
-This script requires:
-  - Python 3.10+ (for the zip() strict = True option)
-  - Slurm (any recent version should work)
-  - Slurm configured with:
-    - JobAcctGatherType=jobacct_gather/linux or jobacct_gather/cgroup
-
-Notes:
-  - Based on output from sacct
-  - Default time period is past day
-  - State filter is based on current job state
-  - GPU columns need AccountingStorageTRES with gres/gpumem and gres/gpuutil
-
-Origin:
-  - From https://github.com/uschpc/slurm-tools (scripts/jobeff, commit 09b59a7, version 1.0.1)
-  - Copyright (c) 2024-2026 USC Center for Advanced Research Computing
-  - Licensed under 0BSD, see LICENSE.jobeff; changes for CBE.next are listed in README.md
-"""
-
-from datetime import datetime, timedelta
-from statistics import quantiles
-import argparse
-import os
-import re
-import subprocess
-import sys
-import unicodedata
-
-# Set up arguments and options ###########################################################
-
-parser = argparse.ArgumentParser(
-    prog = "jobeff",
-    formatter_class = argparse.RawDescriptionHelpFormatter,
-    description = "View job efficiency information",
-    epilog = """\
-examples:
-
-jobeff 123456
-jobeff 123456,123457,123567
-jobeff --me
-jobeff -u ttrojan
-jobeff -a ttrojan_123
-jobeff -n sim
-jobeff -w a01-01
-jobeff -p largemem
-jobeff -s 2025-10-01
-jobeff -s 2025-09-01 -e 2025-09-30
-jobeff -t completed,failed,timeout
-jobeff --me -lc -70
-jobeff --me -lm 50
-jobeff --me -z
-
-notes:
-
-to view all jobs in a job array, use the base array job ID
-to view more job details, run jobinfo <jobid>
-
-support:
-
-https://vbc.atlassian.net/servicedesk/customer/portal/5/group/6
-
-based on jobeff from https://github.com/uschpc/slurm-tools"""
-)
-parser.add_argument(
-    "jobids",
-    nargs = "?",
-    help = "job IDs to query (comma-separated list)"
-)
-parser.add_argument(
-    "-a",
-    "--account",
-    help = "account to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-e",
-    "--end",
-    help = "end date to query for history (YYYY-MM-DD)"
-)
-parser.add_argument(
-    "-lc",
-    "--levelcpu",
-    type = int,
-    help = "only report jobs below(-)/above(+) given CPU efficiency level"
-)
-parser.add_argument(
-    "-lm",
-    "--levelmem",
-    type = int,
-    help = "only report jobs below(-)/above(+) given memory efficiency level"
-)
-parser.add_argument(
-    "--me",
-    action = "store_true",
-    help = "query own jobs"
-)
-parser.add_argument(
-    "-n",
-    "--name",
-    help = "job name (partial or full) to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-w",
-    "--nodelist",
-    help = "node list to query for history (range or comma-separated list)"
-)
-parser.add_argument(
-    "-p",
-    "--partition",
-    help = "partition to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-q",
-    "--qos",
-    help = "QOS to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-s",
-    "--start",
-    help = "start date to query for history (YYYY-MM-DD)"
-)
-parser.add_argument(
-    "-t",
-    "--state",
-    help = "current job state to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-z",
-    "--summary",
-    action = "store_true",
-    help = "print five-number summaries instead of table"
-)
-parser.add_argument(
-    "-u",
-    "--user",
-    help = "user to query for history (comma-separated list)"
-)
-parser.add_argument(
-    "-V",
-    "--version",
-    action = "store_true",
-    help = "print version"
-)
-args = parser.parse_args()
-
-# Require either job IDs or filter options
-if not any(vars(args).values()):
-    print("Error: no job IDs or filter options given", file = sys.stderr)
-    print("See jobeff -h for usage", file = sys.stderr)
-    sys.exit(1)
-
-if args.version:
-    print("jobeff 1.0.1+cbe.1")
-    sys.exit(0)
-
-# Define utility functions ###############################################################
-
-def parsetime(x):
-    """
-    Parse time elements from string
-
-    # Arguments
-    - x (str): sacct value for time
-
-    # Returns
-    - tuple: days, hours, minutes, seconds
-
-    # Notes
-    - Slurm time format is dd-hh:mm:ss.sss
-    - Value will at least include mm:ss
-    """
-    m = re.match(r"(((?P<days>\d+)-)?(?P<hours>\d\d):)?"
-                 + r"(?P<minutes>\d\d):(?P<seconds>\d\d(\.\d+)?)", x)
-    if not m:
-        return 0, 0, 0, 0.0
-    dd = int(m.group("days") or "0")
-    hh = int(m.group("hours") or "0")
-    mm = int(m.group("minutes"))
-    ss = float(m.group("seconds"))
-    return dd, hh, mm, ss
-
-def toseconds(x):
-    """
-    Convert time to seconds
-
-    # Arguments
-    - x (str): sacct value for time
-
-    # Returns
-    - float: time in seconds
-    """
-    dd, hh, mm, ss = parsetime(x)
-    return dd*24*60*60 + hh*60*60 + mm*60 + ss
-
-def tobytes(x):
-    """
-    Convert string to bytes
-
-    # Arguments
-    - x (str): sacct value for size
-
-    # Returns
-    - float: -1.0 (if x is empty)
-    - float: size in bytes
-    """
-    # Some values may be empty if job is RUNNING
-    # Return -1.0 for comparison purposes
-    if not x:
-        return -1.0
-    units = {"K": 10, "M": 20, "G": 30, "T": 40, "P": 50, "E": 60}
-    scale = 2**units.get(x[-1], 0)
-    if scale != 1:
-        x = x[:-1]
-    return float(x) * scale
-
-def tosize(x):
-    """
-    Convert bytes to string with unit
-
-    # Arguments
-    - x (float): size in bytes
-
-    # Returns
-    - str: size with unit (e.g. 52.7G)
-    """
-    for unit in ["", "K", "M", "G", "T"]:
-        if x < 1024 or unit == "T":
-            break
-        x = x / 1024
-    if unit == "":
-        return f"{x:.0f}"
-    return f"{x:.1f}{unit}"
-
-def fitwidth(x, width):
-    """
-    Truncate and left-align string to display width
-
-    # Arguments
-    - x (str): string to fit (e.g. job name)
-    - width (int): display width
-
-    # Returns
-    - str: string padded to width
-
-    # Notes
-    - Wide characters (e.g. CJK) take two columns, combining characters none
-    """
-    out = ""
-    used = 0
-    for c in x:
-        if unicodedata.combining(c):
-            w = 0
-        elif unicodedata.east_asian_width(c) in "WF":
-            w = 2
-        else:
-            w = 1
-        if used + w > width:
-            break
-        out = out + c
-        used = used + w
-    return out + " " * (width - used)
-
-def pctbar(x):
-    """
-    Create percentage visual using line of | up to length 10
-
-    # Arguments
-    - x (str): formatted % or "--"
-
-    # Returns
-    - str: "" (if x is "--")
-    - str: formatted % with visual
-    """
-    if x == "--":
-        return ""
-    n = round(float(x[:-1]) / 10)
-    return x + " [" + f"{('|' * n)[:10]:<10}" + "]"
-
-# Define selector functions ##############################################################
-
-def firstv(x, y):
-    """
-    Select first non-empty value in multi-line output
-
-    # Arguments
-    - x (str): first value to compare
-    - y (str): second value to compare
-
-    # Returns
-    - str: first non-empty value
-    """
-    return x == "" and y or x
-
-def allv(x, y):
-    """
-    Select all values in multi-line output
-
-    # Arguments
-    - x (str): first value to compare
-    - y (str): second value to compare
-
-    # Returns
-    - str: all values (separated by |)
-    """
-    if y == "":
-        return x
-    return x + "|" + y
-
-def maxtime(x, y):
-    """
-    Select max time value in multi-line output
-
-    # Arguments
-    - x (str): first value to compare
-    - y (str): second value to compare
-
-    # Returns
-    - str: max time value
-    """
-    if "UNLIMITED" in [x, y]:
-        return "UNLIMITED"
-    if x in ["", "INVALID"]:
-        return y
-    if y in ["", "INVALID"]:
-        return x
-    return max(x, y)
-
-def selectv(lines, selectors):
-    """
-    Select sacct values from multi-line output
-
-    # Arguments
-    - lines (list): one list of parsed values per line of output
-    - selectors (list): selector functions
-
-    # Returns
-    - list: selected sacct values
-    """
-    # Extract first line of values
-    vals = lines[0]
-    # If more lines, run selector functions
-    for line in lines[1:]:
-        for i, selector in enumerate(selectors):
-            vals[i] = selector(vals[i], line[i])
-    return vals
-
-# Define calculation functions ###########################################################
-
-def cpueff(x, y):
-    """
-    Calculate CPU efficiency
-
-    # Arguments
-    - x (str): sacct value for totalcpu
-    - y (str): sacct value for cputime
-
-    # Returns
-    - str: "--" (if x or y is 0)
-    - str: formatted %
-    """
-    usedcpu = toseconds(x)
-    elapsedcpu = toseconds(y)
-    # Total CPU time is 0 if job not COMPLETED
-    # Elapsed CPU time is 0 if job not started
-    if usedcpu == 0 or elapsedcpu == 0:
-        return "--"
-    return f"{usedcpu / elapsedcpu * 100:5.2f}%"
-
-def memeff(x, y):
-    """
-    Calculate memory efficiency
-
-    # Arguments
-    - x (str): estimated value for max memory used
-    - y (str): sacct value for allocated memory
-
-    # Returns
-    - str: "--" (if x or y is not available)
-    - str: formatted %
-    """
-    # Value set to -1.0 if job not started or is RUNNING and not user or root
-    # Allocated mem set to ?? if not found
-    if x == -1.0 or y == "??":
-        return "--"
-    allocmem = tobytes(y)
-    return f"{x / allocmem * 100:5.2f}%"
-
-# Define functions to get and derive job info ############################################
-
-def getsacctv(scmd, fields):
-    """
-    Get sacct values and modify as needed
-
-    # Arguments
-    - scmd (str): sacct command stem
-    - fields (list): sacct fields to query and associated selector functions
-
-    # Returns
-    - list: list of dicts (one dict per job)
-
-    # Notes
-    - Minimize sacct calls to reduce stress on Slurm
-    - Assumes sacct -n -p options are used
-    - Assumes saact jobid,state fields are present
-    """
-    # Derive sacct command and run
-    keys = [item[0] for item in fields]
-    fmt = ",".join(keys)
-    scmd = scmd + ["-o", fmt]
-    proc = subprocess.run(scmd, env = {"SLURM_TIME_FORMAT":"%Y-%m-%d"}, capture_output = True, text = True)
-    if not proc.stdout:
-        print("No jobs found")
-        sys.exit(0)
-    # Job names may contain \n (causing line break)
-    # So splitting by \n does not necessarily split output by line
-    # First remove all \n and split by |, then group line values using number of fields
-    out = re.sub(r"\n", "", proc.stdout)[:-1]
-    out2 = out.split("|")
-    n = len(fields)
-    out3 = [out2[i:i + n] for i in range(0, len(out2), n)]
-    # Get unique job IDs
-    jobids = []
-    for line in out3:
-        jobid = line[0].split(".")[0]
-        jobids.append(jobid)
-    ujobids = list(set(jobids))
-    # Create dict to store lines grouped by job ID
-    d = {jobid: [] for jobid in ujobids}
-    # Match line to job ID and append to corresponding list in dict
-    for line in out3:
-        jobid = line[0].split(".")[0]
-        d[jobid].append(line)
-    # Output returned from sacct may have multiple lines for each job
-    # Jobs that are PENDING will have one line
-    # Jobs that are CANCELLED or FAILED before starting will have one line
-    # Otherwise, jobs that start will have multiple lines
-    # Main job line, .batch or .interactive line, and .extern line
-    # If srun is used, one line for each srun call
-    # Select one value or combine multiple values depending on field
-    selectors = [item[1] for item in fields]
-    out4 = []
-    for jobout in d.values():
-        vals = selectv(jobout, selectors)
-        v = dict(zip(keys, vals, strict = True))
-        # Replace state CANCELLED by ... with just CANCELLED
-        if "CANCELLED" in v["state"]:
-            v["state"] = "CANCELLED"
-        out4.append(v)
-    # Sort by job ID
-    out5 = sorted(out4, key = lambda x: x["jobid"])
-    return out5
-
-def derivev(vals):
-    """
-    Derive other values from sacct values
-
-    # Arguments
-    - vals (dict): key-value pairs for sacct fields
-
-    # Returns
-    - dict: key-value pairs for original and derived fields
-    """
-    d = vals.copy()
-    # alloctres is empty if resources have not been allocated
-    # If job is PENDING or CANCELLED/FAILED before job started
-    if d["alloctres"] == "":
-        d["allocmem"] = "--"
-    else:
-        # Get allocated memory (may be in varying units)
-        allocmem = re.search(r"mem=([0-9]+.[0-9]+[A-Z]|[0-9]+[A-Z])", d["alloctres"])
-        if allocmem:
-            d["allocmem"] = allocmem.group(1)
-        else:
-            d["allocmem"] = "??"
-    # totalcpu may be reported as 00:00:00 for some completed jobs
-    # Replace with 00:00:00.001 so cpueff will be printed
-    if re.search(r"COMPLETED|CANCELLED|FAILED|TIMEOUT|OUT_OF_MEMORY", d["state"]) and d["totalcpu"] == "00:00:00":
-        d["totalcpu"] = "00:00:00.001"
-    # Calculate CPU efficiency
-    d["cpueff"] = cpueff(d["totalcpu"], d["cputime"])
-    # tresusageintot values may be empty
-    # If job is PENDING or CANCELLED/FAILED before job started
-    # If job is RUNNING but not user or root
-    # Derive max memory used from tresusageintot
-    allmem = re.findall(r",mem=([0-9]+.[0-9]+[A-Z]|[0-9]+[A-Z])", d["tresusageintot"])
-    if not allmem:
-        d["maxmem"] = -1.0
-    else:
-        allmembytes = [tobytes(mem) for mem in allmem]
-        d["maxmem"] = max(allmembytes)
-    # Calculate memory efficiency
-    d["memeff"] = memeff(d["maxmem"], d["allocmem"])
-    # Derive GPU peak usage
-    d.update(gpupeak(d["alloctres"], d["tresusageinmax"]))
-    return d
-
-def gpupeak(alloctres, tresusageinmax):
-    """
-    Derive peak GPU utilization and memory from sacct values
-
-    # Arguments
-    - alloctres (str): sacct value for alloctres
-    - tresusageinmax (str): sacct values for tresusageinmax (separated by |)
-
-    # Returns
-    - dict: gpus (int), gpuutil (str), gpumem (str)
-
-    # Notes
-    - gpuutil is the sum over all GPUs of a step, so divide by the number of GPUs
-    - gpuutil is always 0 on MIG slices, so report n/a
-    - gpuutil and gpumem are "-" for jobs without GPUs and "--" if not available
-    """
-    gpus = re.search(r"gres/gpu=([0-9]+)", alloctres)
-    if not gpus:
-        return {"gpus": 0, "gpuutil": "-", "gpumem": "-"}
-    ngpus = int(gpus.group(1))
-    allutil = re.findall(r"gres/gpuutil=([0-9]+)", tresusageinmax)
-    allmem = re.findall(r"gres/gpumem=([0-9]+.[0-9]+[A-Z]|[0-9]+[A-Z]?)", tresusageinmax)
-    if re.search(r"gres/gpu:[^=,]*_[0-9]+g\.[0-9]+gb=", alloctres):
-        gpuutil = "n/a"
-    elif allutil:
-        gpuutil = f"{max(int(util) for util in allutil) / ngpus:5.2f}%"
-    else:
-        gpuutil = "--"
-    if allmem:
-        gpumem = tosize(max(tobytes(mem) for mem in allmem))
-    else:
-        gpumem = "--"
-    return {"gpus": ngpus, "gpuutil": gpuutil, "gpumem": gpumem}
-
-# Define main function to get job efficiency values ######################################
-
-def getjobeff(scmd, fields):
-    """
-    Get job efficiency values
-
-    # Arguments
-    - scmd (str): sacct command stem
-    - fields (list): sacct fields to query and associated selector functions
-
-    # Returns
-    - list: list of dicts (one dict per job)
-    """
-    sacctv = getsacctv(scmd, fields)
-    eff = []
-    for jobout in sacctv:
-        out = derivev(jobout)
-        eff.append(out)
-    return eff
-
-# Get job efficiency values ##############################################################
-
-# Specify sacct fields to query and associated selector functions
-fs = [["jobid", firstv],
-      ["state", firstv],
-      ["user", firstv],
-      ["jobname", firstv],
-      ["alloctres", firstv],
-      ["cputime", firstv],
-      ["totalcpu", firstv],
-      ["tresusageintot", allv],
-      ["tresusageinmax", allv]]
-
-# Derive sacct command stem based on given arguments
-if args.jobids:
-    cmd = ["sacct", "-n", "-p", "-j", args.jobids]
-else:
-    cmd = ["sacct", "-n", "-p", "-a"]
-
-    tday = datetime.today()
-    yday = tday - timedelta(days = 1)
-    tday = tday.strftime("%Y-%m-%dT%H:%M:%S")
-    yday = yday.strftime("%Y-%m-%d")
-
-    if args.start and args.end:
-        cmd = cmd + ["-S", args.start, "-E", args.end]
-    elif args.start and not args.end:
-        cmd = cmd + ["-S", args.start, "-E", tday]
-    elif not args.start and args.end:
-        print("Error: no start date given", file = sys.stderr)
-        sys.exit(1)
-    else:
-        cmd = cmd + ["-S", yday, "-E", tday]
-    if args.account:
-        cmd = cmd + ["-A", args.account]
-    if args.me:
-        cmd = cmd + ["-u", os.environ["USER"]]
-    if args.nodelist:
-        cmd = cmd + ["-N", args.nodelist]
-    if args.partition:
-        cmd = cmd + ["-r", args.partition]
-    if args.qos:
-        cmd = cmd + ["-q", args.qos]
-    if args.user:
-        cmd = cmd + ["-u", args.user]
-
-# Run main function to get job efficiency values
-res = getjobeff(cmd, fs)
-
-# Filter by job name using partial or full match
-if args.name:
-    names = args.name.replace(",", "|")
-    res = [job for job in res if re.search(names, job["jobname"])]
-
-# sacct filters job state over the given time period, which could be multiple states
-# Filter based on current job state instead
-if args.state:
-    states = args.state.upper().replace(",", "|")
-    res = [job for job in res if re.search(states, job["state"])]
-
-# Filter by efficiency levels
-if args.levelcpu:
-    res = [job for job in res if job["cpueff"] != "--"]
-    if args.levelcpu < 0:
-        res = [job for job in res if float(job["cpueff"][:-1]) <= float(args.levelcpu * -1)]
-    else:
-        res = [job for job in res if float(job["cpueff"][:-1]) >= float(args.levelcpu)]
-if args.levelmem:
-    res = [job for job in res if job["memeff"] != "--"]
-    if args.levelmem < 0:
-        res = [job for job in res if float(job["memeff"][:-1]) <= float(args.levelmem * -1)]
-    else:
-        res = [job for job in res if float(job["memeff"][:-1]) >= float(args.levelmem)]
-
-# Exit if no jobs found after filters
-if not res:
-    print("No jobs found")
-    sys.exit(0)
-
-# Print results ##########################################################################
-
-if not args.summary:
-    # Print table of job efficiency values
-    # Show GPU columns only if any listed job has GPUs
-    gpucols = any(job["gpus"] > 0 for job in res)
-    cols = [["Job ID", 13, "<"], ["Job Name", 20, "<"], ["State", 10, ">"],
-            ["CPU Efficiency", 20, ">"], ["Memory Efficiency", 20, ">"]]
-    if gpucols:
-        cols = cols + [["GPU Util Peak", 20, ">"], ["GPU Mem Peak", 12, ">"]]
-    print("-" * (sum(col[1] for col in cols) + len(cols) - 1))
-    print(" ".join(f"{name:{align}{width}}" for name, width, align in cols))
-    print(" ".join("-" * width for name, width, align in cols))
-    for job in res:
-        line = (f"{job['jobid'][:13]:<13}" + " " +
-                fitwidth(job["jobname"], 20) + " " +
-                f"{job['state'][:10]:>10}" + " " +
-                f"{pctbar(job['cpueff'])[:20]:>20}" + " " +
-                f"{pctbar(job['memeff'])[:20]:>20}")
-        if gpucols:
-            if job["gpuutil"] in ["-", "--", "n/a"]:
-                vgpuutil = job["gpuutil"]
-            else:
-                vgpuutil = pctbar(job["gpuutil"])
-            line = line + " " + f"{vgpuutil[:20]:>20}" + " " + f"{job['gpumem'][:12]:>12}"
-        print(line)
-else:
-    # Print five-number summaries for job efficiency values
-    # Exclude jobs without efficiency values
-    res = [job for job in res if job["cpueff"] != "--"]
-    res = [job for job in res if job["memeff"] != "--"]
-    if not res or len(res) == 1:
-        print("No jobs found to summarize")
-        sys.exit(0)
-    allcpueff = [float(job["cpueff"][:-1]) for job in res]
-    allmemeff = [float(job["memeff"][:-1]) for job in res]
-    qcpu = [round(q, 2) for q in quantiles(allcpueff, n = 4)]
-    qmem = [round(q, 2) for q in quantiles(allmemeff, n = 4)]
-    print("----------------------------------------------------")
-    print("Five-number summaries for job efficiencies          ")
-    print("----------------------------------------------------")
-    print("Number of jobs: " + str(len(res)))
-    print("")
-    print("        Min     Q1      Med     Q3      Max")
-    print("CPU:   " + " " +
-          f"{min(allcpueff):>6}" + "  " +
-          f"{qcpu[0]:>6}" + "  " +
-          f"{qcpu[1]:>6}" + "  " +
-          f"{qcpu[2]:>6}" + "  " +
-          f"{max(allcpueff):>6}")
-    print("Memory:" + " " +
-          f"{min(allmemeff):>6}" + "  " +
-          f"{qmem[0]:>6}" + "  " +
-          f"{qmem[1]:>6}" + "  " +
-          f"{qmem[2]:>6}" + "  " +
-          f"{max(allmemeff):>6}")
+#!/bin/bash
+
+# Show the CPU, memory and GPU efficiency of a running or finished Slurm job.
+# This script uses Bash and the Slurm "sacct" and "sstat" tools to provide
+# output similar to the "seff" tool from the slurm-contribs RPM package.
+# For a running job, the steps still running are read with "sstat".
+# Exit codes: 0 OK, 1 usage, 2 job not found, 3 job of another user (not visible), 4 job is not running or ended.
+# Notes:
+# 1. The SLUID (Slurm Lexicographically-sortable Unique ID) parameter was added in 24.11,
+#    see https://slurm.schedmd.com/squeue.html#OPT_Sluid
+#    The sacct field Exclusive was added in 26.05. Both fields are only used if sacct has them.
+# 2. The sacct command used here needs to connect to slurmdbd,
+#    so please verify network and firewall settings.
+#
+# Author: Ole Holm Nielsen <Ole.H.Nielsen@fysik.dtu.dk>
+# Homepage: https://github.com/OleHolmNielsen/Slurm_tools/tree/master/jobs
+
+function usage() {
+	echo "Usage: jobeff [Options] [Jobid | SLUID]"
+	echo "       The job may be given by its Jobid or its Slurm SLUID."
+	echo "       If omitted, the environment variable SLURM_JOB_ID is used."
+	echo "       Options:"
+	echo "       -h    Help menu"
+	echo "       -d    Debug mode: display raw Slurm data"
+	exit 1
+}
+
+debug=0
+while getopts "hd" opt
+do
+	case $opt in
+		d) debug=1 ;;
+		*) usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+# Catch more than 1 arguments
+[ $# -gt 1 ] && usage
+
+# An explicit Jobid or SLUID argument takes precedence over SLURM_JOB_ID from a Slurm job environment.
+# The value is passed on to "sacct -j", which accepts both. sstat is called with the numeric JobIDRaw from sacct.
+if [ $# -eq 1 ]
+then
+	jobid=$1
+else
+	jobid=$SLURM_JOB_ID
+fi
+if [ -z "$jobid" ]
+then
+	echo "Error: No Jobid or SLUID was given and the environment variable SLURM_JOB_ID is not set." >&2
+	usage
+fi
+
+### CONFIGURE these settings for your cluster:
+
+# The SlurmUser of slurm.conf (sacct shows all jobs to root and SlurmUser).
+slurm_user=slurm
+# Energy values (Joules) above this are assumed to be errors: due to former Slurm bugs the
+# value may be astronomically large (such as 18446744073709551614, Slurm's NO_VAL64).
+max_energy=10000000000		# 10 GJ = 2778 kWh = 2.778 MWh
+# Warn about inefficient GPU usage when the max or average GPU utilization (%) is below this value.
+gpu_util_threshold=10
+# Width of the Parameter label column in the report.
+label_width=19
+
+### Helper functions
+
+# Print the values of KEY in TRES strings ("cpu=4,mem=40000M,node=1") read from stdin.
+function tres() { grep -oE "(^|,)$1=[^,]*" | cut -d= -f2-; }
+
+# Lowest and highest of a list of sizes such as 1500, 900M, 2G (n/a if empty).
+function lowest() { sort -h | head -1 | grep . || echo n/a; }
+function highest() { sort -h | tail -1 | grep . || echo n/a; }
+
+# Evaluate a floating point expression: calc FORMAT EXPRESSION
+function calc() { awk "BEGIN { printf \"$1\", $2 }"; }
+
+# Convert a memory size such as 40000M (or plain bytes) to bytes.
+function to_bytes() {
+	local value=${1:-0}
+	case $value in
+		*K) echo $(( ${value%K} * 1024 )) ;;
+		*M) echo $(( ${value%M} * 1024**2 )) ;;
+		*G) echo $(( ${value%G} * 1024**3 )) ;;
+		*T) echo $(( ${value%T} * 1024**4 )) ;;
+		*)  echo "$value" ;;
+	esac
+}
+
+# Format bytes as e.g. "361.20 MB".
+function bytes2str() {
+	awk -v b="$1" 'BEGIN {
+		if (b <= 0) { print "0.00 MB"; exit }
+		split("B KB MB GB TB PB", unit, " ")
+		e = int(log(b) / log(1024)); if (e > 5) e = 5
+		printf "%.2f %s", b / 1024^e, unit[e + 1]
+	}'
+}
+
+# Format an energy in Joules as e.g. "2.87 kJ" (in awk, as Slurm may give values too large for Bash integers).
+function joule2str() {
+	awk -v j="$1" 'BEGIN {
+		if (j < 1000) { printf "%d J", j; exit }
+		split("J kJ MJ GJ TJ PJ EJ", unit, " ")
+		for (e = 0; j >= 999.995 && e < 6; e++) j /= 1000	# 999.995 would round up to 1000.00
+		printf "%.2f %s", j, unit[e + 1]
+	}'
+}
+
+# Convert a sacct time ([D-][HH:]MM:SS[.mmm]) to whole seconds, rounded.
+function time2sec() {
+	awk -v t="$1" 'BEGIN {
+		if (split(t, a, "-") == 2) { days = a[1]; t = a[2] }
+		n = split(t, p, ":")
+		for (i = 1; i <= n; i++) s = s * 60 + p[i]
+		printf "%d", days * 86400 + s + 0.5
+	}'
+}
+
+# Print a report line with the label and the value(s) in aligned columns: field LABEL VALUE...
+# An empty LABEL prints a continuation line of the previous value.
+function field() {
+	local label=${1:+$1:}
+	shift
+	printf "%-${label_width}s %s\n" "$label" "$*"
+}
+
+# Format seconds as [D-]HH:MM:SS.
+function time2str() {
+	local t=$1 days=$(($1 / 86400))
+	[ $days -ge 1 ] && printf "%d-" $days
+	printf "%02d:%02d:%02d" $((t % 86400 / 3600)) $((t % 3600 / 60)) $((t % 60))
+}
+
+### Gather job data
+
+# Root and SlurmUser can see all jobs. Whether other users can see the jobs of other users
+# depends on PrivateData in slurmdbd.conf (and on being a coordinator or Slurm administrator).
+# Slurm user commands cannot read the slurmdbd.conf settings, so just try sacct.  If the job is not visible,
+# squeue tells whether it belongs to another user (if the job is still in the queue).
+me=$(id -un)
+privileged=0
+[[ $me == root || $me == "$slurm_user" ]] && privileged=1
+
+# The job line is the first one without a ".step" suffix. (Not using sacct -X,
+# as TotalCPU then no longer includes the CPU time of the steps.)
+# The job fields as FIELD:VARIABLE pairs, in the order they are read into the variables.
+job_columns="JobID:id JobIDRaw:raw_id SLUID:sluid User:user Group:group Account:account State:state Cluster:cluster
+	Partition:partition NodeList:nodelist AllocCPUS:ncpus AllocNodes:nnodes AllocTRES:alloc TotalCPU:totalcpu
+	ElapsedRaw:walltime ExitCode:exitcode Submit:submit Start:start End:end ConsumedEnergyRaw:energy Exclusive:exclusive"
+# Fields that older Slurm versions do not have: SLUID (added in 24.11) and Exclusive (added in 26.05).
+# sacct fails with "Invalid field requested" for an unknown field, so these are only requested if
+# "sacct --helpformat" (which does not contact the Slurm database) lists them. Otherwise the variable is empty.
+optional_fields="SLUID Exclusive"
+sacct_fields=" $(sacct --helpformat 2>/dev/null | tr -s ' \t' '\n\n' | paste -sd' ') "
+job_fields="" job_vars=()
+for column in $job_columns
+do
+	fname=${column%%:*}
+	[[ " $optional_fields " == *" $fname "* && $sacct_fields != *" $fname "* ]] && continue
+	job_fields+=${job_fields:+,}$fname
+	job_vars+=("${column#*:}")
+done
+# sacct fails (non-zero exit status, error message on stderr) when the Slurm database is not responding.
+# The times are printed in the standard format YYYY-MM-DDTHH:MM:SS, which is also used in sacct queries below.
+export SLURM_TIME_FORMAT=standard
+# The usage data of the job steps (step_fields) are read in the same sacct call,
+# after the job fields, to minimize the number of calls to the Slurm database.
+step_fields=JobID,TRESUsageInTot,TRESUsageInMax,TRESUsageInAve
+# WorkDir (not available from sstat) is the last field, so that a "|" in the directory name cannot shift other fields.
+sacct_data=$(sacct -a -P -n --noconvert -j "$jobid" -o $job_fields,${step_fields#JobID,},WorkDir 2>&1)
+status=$?
+if [ $status -ne 0 ]
+then
+	echo "sacct failed (exit status $status):" >&2
+	echo "$sacct_data" >&2
+	exit 2
+fi
+# Keep only the parsable lines (skipping any warnings from sacct).
+sacct_data=$(awk -F'|' 'NF > 1' <<< "$sacct_data")
+job=$(awk -F'|' '$1 !~ /\./' <<< "$sacct_data" | head -1)
+if [ -z "$job" ]
+then
+	[ $privileged -eq 1 ] && { echo "Error: Job $jobid not found." >&2; exit 2; }
+	owner=$(squeue -h -j "$jobid" -O UserName: 2>/dev/null | head -1)
+	if [[ -n $owner && $owner != "$me" ]]
+	then
+		echo "Error: Job $jobid belongs to user $owner, and the Slurm database does not show other users' jobs to you." >&2
+		exit 3
+	fi
+	echo "Error: Job $jobid not found among the jobs visible to you." >&2
+	exit 2
+fi
+IFS='|' read -r "${job_vars[@]}" _ _ _ workdir <<< "$job"
+state=${state%% *}			# "CANCELLED by 123" -> "CANCELLED"
+
+# Statistics are available for running jobs (so far) and for jobs that have ended.
+running=0
+case $state in
+	RUNNING) running=1 ;;
+	COMPLETED|FAILED|CANCELLED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED) ;;
+	*) echo "Job $jobid is in state $state: efficiency statistics are only available once the job is running." >&2
+	   exit 4 ;;
+esac
+[ "${ncpus:-0}" -eq 0 ] && ncpus=1
+[ "${nnodes:-0}" -eq 0 ] && nnodes=1
+
+# Usage data of the job steps: step_usage [--noconvert] -o FIELDS
+# sacct has the data of steps that have ended. For a running job, sstat adds the
+# steps still running (sstat lists them by the raw job ID, also for array jobs).
+function step_usage() {
+	sacct -P -n -j "$jobid" "$@" 2>/dev/null
+	[ $running -eq 1 ] && sstat -P -n -a -j "$raw_id" "$@" 2>/dev/null
+}
+
+# The step fields from sacct: JobID and the last fields after the job fields.
+steps=$(awk -F'|' -v OFS='|' -v n=$(( $(tr -cd , <<< "$job_fields" | wc -c) + 1 )) '{ print $1, $(n+1), $(n+2), $(n+3) }' <<< "$sacct_data")
+# For a running job, sstat also gives the energy consumed so far by the running steps
+# (ConsumedEnergyRaw, in Joules), as sacct has the energy only when the job has ended.
+# The steps overlap in time (the extern step spans the whole job), so take the largest value.
+# Invalid values above max_energy (see above) are skipped.
+running_steps=""
+if [ $running -eq 1 ]
+then
+	running_steps=$(sstat -P -n -a --noconvert -j "$raw_id" -o $step_fields,ConsumedEnergyRaw 2>/dev/null)
+	energy=$(awk -F'|' -v e="${energy:-0}" -v max=$max_energy '$5 > e && $5 <= max { e = $5 } END { printf "%.0f", e }' <<< "$running_steps")
+	running_steps=$(cut -s -d'|' -f1-4 <<< "$running_steps")
+fi
+[ -n "$running_steps" ] && steps+=$'\n'"$running_steps"
+
+if [ $debug -eq 1 ]
+then
+	echo "Slurm data ($job_fields):"
+	echo "$job"
+	echo "Slurm step data ($step_fields):"
+	echo "$steps"
+	echo
+fi
+
+### Now print the job efficiency report
+
+heading="Efficiency report for Slurm job $id"
+echo "$heading"
+echo "${heading//?/=}"	# Underline of the same length
+echo
+printf "%-${label_width}s %s\n" "Parameter" "Value" "---------" "-----"	# Column headings, aligned as in field()
+field "Job ID" "$raw_id"
+[[ $id == *_* ]] && field "Array Job ID" "$id"
+[ -n "$sluid" ] && field "Job SLUID" "$sluid"
+field "Cluster" "$cluster"
+field "Partition" "$partition"
+field "NodeList" "$nodelist"
+# The user's full name is the first comma-separated item of the passwd GECOS field,
+# where "&" stands for the capitalized login name. It may be missing.
+fullname=$(getent passwd "$user" 2>/dev/null | cut -d: -f5 | cut -d, -f1)
+fullname=${fullname//&/${user^}}
+field "User/Group" "$user/$group${fullname:+ ($fullname)}"
+field "Account" "${account:-n/a}"
+field "WorkDir" "${workdir:-n/a}"
+if [ $running -eq 1 ]
+then
+	field "State" "$state (statistics so far)"
+else
+	field "State" "$state (exit code ${exitcode%%:*})"	 # ExitCode is "exit:signal"
+fi
+field "Submit time" "$submit"
+field "Start time" "$start"
+field "Elapsed time" "$(time2str $walltime)"
+field "End time" "$end"
+if [ $ncpus -eq 1 ]
+then
+	field "Cores" "1"
+else
+	field "Nodes" "$nnodes"
+	field "Cores per node" "$((ncpus / nnodes))"
+fi
+
+### CPU report
+
+# TotalCPU of the job is the sum over all its steps that have ended.
+# Add the CPU time of the steps still running, from sstat (the cpu entry of TRESUsageInTot).
+cputime=$(time2sec "${totalcpu:-0}")
+for t in $(cut -s -d'|' -f2 <<< "$running_steps" | tres cpu); do
+	cputime=$((cputime + $(time2sec "$t")))
+done
+corewalltime=$((walltime * ncpus))
+field "CPU Utilized" "$(time2str $cputime)"
+field "CPU Efficiency" "$(calc %.2f "$corewalltime ? $cputime / $corewalltime * 100 : 0")% of $(time2str $corewalltime) core-walltime"
+
+### Memory usage report
+
+# Memory used: TRESUsageInTot mem is the sum of the memory peaks of all tasks of a step.
+# Take the step with the largest sum, and the max and average task peak of that step.
+used=0 task_max=0 task_ave=0
+while IFS='|' read -r step tot max ave; do
+	tot=$(tres mem <<< "$tot")
+	if [[ $step == "$id".* || $step == "$raw_id".* ]] && (( ${tot:-0} > used ))
+	then
+		used=$tot
+		task_max=$(tres mem <<< "$max")
+		task_ave=$(tres mem <<< "$ave")
+	fi
+done <<< "$steps"
+field "Memory Utilized" "$(bytes2str $used)"
+
+# Memory allocated, per core or per node. sacct's parsable output does not tell which
+# was requested, but the JSON output does (needs jq; otherwise assume per node).
+allocated=$(to_bytes "$(tres mem <<< "$alloc")")
+per=node divisor=$nnodes
+if command -v jq > /dev/null &&
+	[ "$(sacct --json -j "$jobid" 2>/dev/null |
+	jq --argjson id "$raw_id" '[.jobs[] | select(.job_id == $id)][0].required.memory_per_cpu.set')" = true ]
+then
+	per=core divisor=$ncpus
+fi
+field "Memory Efficiency" "$(calc %.2f "$allocated ? $used / $allocated * 100 : 0")% of $(bytes2str $allocated) ($(bytes2str $((allocated / divisor)))/$per)"
+if (( ${task_ave:-0} > 0 && ${task_max:-0} > task_ave ))
+then
+	field "Please note" "The task which had the largest memory consumption"
+	field "" "differs by $(calc %.2f "$task_max / $task_ave * 100")% from the average task max memory consumption"
+fi
+
+### GPU report (if any were allocated)
+
+# Usage over all steps: the lowest task minimum, the highest task maximum, and the highest step average.
+if [[ $alloc == *gres/gpu* ]]
+then
+	usage=$(step_usage -o TRESUsageInMin,TRESUsageInMax,TRESUsageInAve)
+	min=$(cut -d'|' -f1 <<< "$usage") max=$(cut -d'|' -f2 <<< "$usage") ave=$(cut -d'|' -f3 <<< "$usage")
+	ngpus=$(tres gres/gpu <<< "$alloc")
+	gpus="gres/gpu=$ngpus"
+	# The GPU type(s), if any, from AllocTRES entries such as gres/gpu:a100=1
+	gpu_types=$(grep -oE '(^|,)gres/gpu:[^=,]+' <<< "$alloc" | cut -d: -f2 | paste -sd,)
+	field "GPUs per node" "$((ngpus / nnodes))${gpu_types:+ ($gpu_types)}"
+	field "GPU AllocTRES" "$alloc"
+	gpu_max=$(tres gres/gpuutil <<< "$max" | highest)
+	gpu_avg=$(tres gres/gpuutil <<< "$ave" | highest)
+	field "GPU utilization" "min $(tres gres/gpuutil <<< "$min" | lowest)%," \
+		 "max $gpu_max%," \
+		 "avg $gpu_avg% ($gpus)"
+	# Warn when the max or average GPU utilization is below the threshold (skipped when there is no GPU data)
+	if [[ $gpu_max != n/a && $gpu_avg != n/a ]] &&
+		awk -v max="$gpu_max" -v avg="$gpu_avg" -v t="$gpu_util_threshold" 'BEGIN { exit !(max < t || avg < t) }'
+	then
+		field "Warning" "The max or avg GPU utilization is below ${gpu_util_threshold}%:"
+		field "" "the job seems not to use the allocated GPUs efficiently"
+	fi
+	field "GPU memory" "min $(tres gres/gpumem <<< "$min" | lowest)," \
+		 "max $(tres gres/gpumem <<< "$max" | highest)," \
+		 "avg $(tres gres/gpumem <<< "$ave" | highest) (MB) ($gpus)"
+fi
+
+### Energy report (if Slurm has measured the energy)
+
+# The code below only deals with the energy consumed by the job.
+# It is not executed if Slurm has not measured the energy (ConsumedEnergyRaw is 0 or empty),
+# which is the case on clusters without energy accounting (AcctGatherEnergyType in slurm.conf).
+if [[ ${energy:-0} != 0 ]]
+then
+	# Energy consumed by the job in Joules (ConsumedEnergyRaw), if measured (1 kWh = 3600000 J).
+	# Values above max_energy are assumed to be errors. (Compared in awk, as they may overflow Bash integers.)
+	kwh=$(awk -v e="${energy:-0}" 'BEGIN { kwh = e / 3600000; printf (kwh < 1 ? "%.3g" : kwh > 10 ? "%.0f" : "%.3f"), kwh }')
+	case $(awk -v e="${energy:-0}" -v max=$max_energy 'BEGIN { print (e > max ? "error" : e > 0 ? "ok" : "none") }') in
+		ok)	field "Energy consumed" "$kwh kWh ($(joule2str "$energy"))"
+			# Slurm measures the energy of entire nodes. If other jobs ran on the nodes
+			# while this job was running (node state Mixed), the energy also includes theirs.
+			# Exclusive=NODE (sbatch --exclusive): the job had its nodes to itself.
+			# Otherwise look up the other jobs with sacct, using times in the standard (sortable) format.
+			if [[ ${exclusive^^} != NODE ]]
+			then
+				t_end=$end
+				[[ $t_end == Unknown || -z $t_end ]] && t_end=$(date +%Y-%m-%dT%H:%M:%S)
+				shared=$(sacct -a -n -P -X -s R -N "$nodelist" -S "$start" -E "$t_end" \
+					-o JobIDRaw,Start,End 2>/dev/null |
+					awk -F'|' -v id="$raw_id" -v s="$start" -v e="$t_end" '$1 != id && ($3 > s || $3 == "Unknown") && $2 < e' | wc -l)
+				# Unless run by root or SlurmUser, sacct may only show the user's own jobs (PrivateData
+				# in slurmdbd.conf). Then other users' jobs may have shared the nodes without being seen,
+				# if this job did not allocate all CPUs of its nodes (scontrol is only called in that case).
+				if (( shared > 0 ))
+				then
+					field "" "Note: This is the energy of the entire nodes, which were shared with $shared other job(s)"
+					field "" "(Mixed node state), so it is not the energy of this job alone"
+				elif [ $privileged -eq 0 ] &&
+					(( ncpus < $(scontrol show node -o "$nodelist" 2>/dev/null | grep -oE 'CPUTot=[0-9]+' | awk -F= '{ n += $2 } END { print n + 0 }') ))
+				then
+					field "" "Note: This is the energy of the entire nodes, and it may include other jobs"
+					field "" "which shared the nodes (Mixed node state), so it may not be the energy of this job alone"
+				fi
+			fi ;;
+		error)	field "Energy consumed" "n/a (Slurm reported an invalid value of $kwh kWh)" ;;
+	esac
+fi
+
+### End of report

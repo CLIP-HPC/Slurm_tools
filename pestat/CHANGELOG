@@ -1,3 +1,44 @@
+Date: 04 December 2026
+----------------------
+
+Configuration change:
+
+* The Slurm commands are now found in the PATH.  If they are installed in a directory
+  which is not in the PATH, set prefix=<directory> in /etc/pestat.conf or ~/.pestat.conf.
+  Sites which edited prefix in the pestat script itself should move this setting
+  to /etc/pestat.conf.  pestat prints an error message if the Slurm commands are not found.
+
+New features:
+
+* The CPUload is printed in BLINKING RED if it is more than 50% above the ideal load.
+  The factor is set by cpuload_blink=1.5 (see pestat.conf).
+
+  Nodes in the idle, plnd (planned) or boot states are shown in normal RED, not
+  BLINKING RED, because Slurm reports the 15-minute load average, so these nodes
+  may have a significant load for a while after the last job has ended.
+
+Bug fixes:
+
+* The Partition column was random for nodes in multiple partitions, because sinfo
+  lists the partitions in a random order.  The default partition is now shown first.
+
+* pestat -u rejected valid usernames containing "_", "-" or ".".
+
+* pestat -G printed the GPU count of a previous node on nodes without GPUs.
+
+* The "$" suffix of the node state (maintenance) was not removed.
+
+* pestat -F also printed MAGENTA flagged nodes (multi-node jobs on nodes in state mixed).
+
+* sinfo fields longer than 30 characters (for example GRES on nodes with several
+  GRES types) were truncated and merged with the next field.  The fields are now
+  printed at full length.
+
+* The JobArrayID of array jobs was no longer printed after the JobID (since June 2022),
+  although the column heading said JobID(JobArrayID).  Array jobs are again printed as
+  JobID(JobArrayID), and the heading shows (JobArrayID) only if a printed node runs array jobs.
+
+Changes under the hood:  The Bash and Awk code has been simplified for better readability.
 
 Date: 06 April 2021
 -------------------
