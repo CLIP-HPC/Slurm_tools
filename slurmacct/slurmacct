@@ -4,14 +4,12 @@
 # Author:	Ole.H.Nielsen@fysik.dtu.dk
 # Homepage: https://github.com/OleHolmNielsen/Slurm_tools/
 
-#####################################################################################
-#
-# Command usage:
-#
 function usage()
 {
 	cat <<EOF
-Usage: slurmacct [-C|-T|-N] [-s Start_time -e End_time | -c | -y | | -w | -m monthyear | -Y yyyy ] [-p partition(s)] [-u username] [-g groupname] [-G | -P ] [-W workdir] [-r report-prefix] [-n] [-h]
+Usage: slurmacct [-C|-T|-N] [-s Start_time -e End_time | -c | -y | -w | -m monthyear | -Y yyyy ]
+         [-p partition(s)] [-u username] [-a account] [-G | -P ] [-W workdir] [-r report-prefix]
+         [-n] [-h]
 where:
 	-C: Print CPU usage (Default option)
 	-T: Print Trackable resource (TRES) GPU usage in stead of CPU usage
@@ -24,10 +22,11 @@ where:
 	-m monthyear: Select month and year (like "november2019")
 	-Y yyyy: Select the entire year yyyy (like "2025")
 	-p partition(s): Select only Slurm partion <partition>[,partition2,...]
-	-u username: Print only user <username> 
-	-g groupname: Print only users in UNIX group <groupname>
-	-G: Print only groupwise summed accounting data
-	-P: Print only Parent group summed accounting data
+	-u username: Print only user <username>
+	-a account: Print only jobs in Slurm account <account>
+	-g account: Deprecated alias for -a
+	-G: Print only accountwise summed accounting data
+	-P: Print only Parent account summed accounting data
 	-W directory: Print only jobs with this string in the job WorkDir
 	-r: Report name prefix
 	-n: No header information is printed (append to existing report)
@@ -41,527 +40,515 @@ EOF
 }
 
 #####################################################################################
+# Configuration
 
 # Default report file prefix
 REPORT_PREFIX=/tmp/Slurm_report_acct_
-# The Slurm accounts file, see:
+# The Slurm accounts file with parent accounts, see:
 # https://github.com/OleHolmNielsen/Slurm_tools/tree/master/slurmacct
-export PARENTFILE="/etc/slurm/accounts.conf"
-
-export partition=""
-export username=""
-export groupname=""
-export workdir=""
-export ALLGROUPS=0
-export reportby="USERS"
-# Default: CPU accounting
-export TRES="cpus"
-# Mutually exclusive accounting types: CPUUSAGE, NODEUSAGE or TRES/GPU
-export CPUUSAGE=0
-export NODEUSAGE=0
-export TRESGPU=0
-
-# Sorting on the percentage(%) usage column.
-SORTCOLUMN=5
-export printheader=1
-export month="last"
-# A separator line:
+PARENTFILE="/etc/slurm/accounts.conf"
+# A separator line
 line="--------------------------------------------------------------------------------"
 
+#####################################################################################
+# Default values of options
+
+reporttype=""		# CPU, NODE or GPU (set by -C, -N or -T)
+reportby="USERS"	# USERS, ACCOUNTS (-G) or PARENT ACCOUNTS (-P)
+partition=""
+username=""
+accountname=""
+workdir=""
+start_time=""
+end_time=""
+REPORT_NAME=""
+printheader=1
+
+function error()
+{
+	echo "ERROR: $*" >&2
+	exit 1
+}
+
+# Exit with an error if a Slurm database command ($1) failed with exit code $2
+function db_error()
+{
+	error "The command $1 failed with exit code $2, see its error message above"
+}
+
+# Select the report type, making sure that -C, -N and -T are not combined
+function set_reporttype()
+{
+	if [[ -n "$reporttype" && "$reporttype" != "$1" ]]
+	then
+		error "Options -C, -N, and -T are mutually exclusive. Please specify only one."
+	fi
+	reporttype="$1"
+}
+
+# Set end_time to the date $1 (YYYY-MM-DD), but not later than midnight this morning,
+# so that today's jobs are left out of a month or year which has not yet ended.
+function set_end_time()
+{
+	local today
+	today=$(date +%F)
+	if [[ "$1" > "$today" ]]
+	then
+		end_time=$(date -d "$today" +%m%d%y)
+	else
+		end_time=$(date -d "$1" +%m%d%y)
+	fi
+}
+
+# Select an entire month. The argument is any date string accepted by "date -d"
+# which lies within the month.
+function select_month()
+{
+	local firstday
+	firstday=$(date -d "$1" +%Y-%m-01) || error "Invalid month: $1"
+	start_time=$(date -d "$firstday" +%m%d%y)
+	set_end_time "$(date -d "$firstday + 1 month" +%F)"
+	REPORT_NAME=$(date -d "$firstday" +%B_%Y)
+}
+
+#####################################################################################
 # Process options
-while getopts "p:u:g:s:e:r:m:W:Y:cywGPCTNhn" options; do
-	case $options in
-		p )     export partition=$OPTARG
-			echo " - Print only accounting in Slurm partition $OPTARG"
-			;;
-		u )     # Keep only the 1st username in a comma-separated list
-                        export username=`echo -n $OPTARG | sed '/,.*$/s///g'`
-			export ALLGROUPS=0
-			echo " - Print only user $OPTARG"
-			;;
-		g )     export groupname="$OPTARG"
-			export ALLGROUPS=0
-			SORTCOLUMN=5
-			echo " - Print only users in UNIX group $OPTARG"
-			;;
-		G )     export ALLGROUPS=1
-			export reportby="GROUPS"
-			export username=""
-			export groupname=""
-			SORTCOLUMN=4
-			echo " - Print only groupwise summed accounting data"
-			;;
-		P )     export ALLGROUPS=1
-			export PARENTGROUPS=1
-			if [[ ! -f $PARENTFILE ]]
-			then
-				echo "ERROR: Parent group file $PARENTFILE not found"
-				exit -1
-			fi
-			export reportby="PARENT GROUPS"
-			export username=""
-			export groupname=""
-			SORTCOLUMN=4
-			echo " - Print only Parent group summed accounting data"
-			;;
-		C )     export CPUUSAGE=1	# CPU accounting: The default option
-			export TRES="cpus"
-			SORTCOLUMN=4
+
+while getopts "p:u:a:g:s:e:r:m:W:Y:cywGPCTNhn" option; do
+	case $option in
+		C )	set_reporttype CPU
 			echo " - Print CPU usage"
 			;;
-		N )     export NODEUSAGE=1	# NODE accounting
-			export TRES="node"
-			SORTCOLUMN=4
+		N )	set_reporttype NODE
 			echo " - Print NODE usage"
 			;;
-		T )     export TRESGPU=1	# TRES GPU accounting
-			export TRES="gpus"
-			SORTCOLUMN=4
+		T )	set_reporttype GPU
 			echo " - Print Trackable resource (TRES) GPU usage"
 			;;
-		s )     export start_time=$OPTARG
+		s )	start_time="$OPTARG"
+			REPORT_NAME=""
 			echo " - Start date $OPTARG"
-			REPORT_NAME=${start_time}_${end_time}
 			;;
-		e )     export end_time=$OPTARG
+		e )	end_time="$OPTARG"
+			REPORT_NAME=""
 			echo " - End date $OPTARG"
-			REPORT_NAME=${start_time}_${end_time}
 			;;
-		m )     echo " - Select month $OPTARG"
-			start_time=`date -d "1$OPTARG" +%m01%y`
-			end_time=`date -d "1$OPTARG + 1 month" +%m01%y`
-			MONTH=`date -d "1$OPTARG" +%B`
-			YEAR=`date -d "1$OPTARG" +%Y`
-			REPORT_NAME=${MONTH}_${YEAR}
-			;;
-		c )     export start_time=`date +%m01%y`
-			export end_time=`date +%m%d%y`
-			echo " - Select current month from $start_time until $end_time"
+		c )	start_time=$(date +%m01%y)
+			end_time=$(date +%m%d%y)
 			REPORT_NAME=Current_month
+			echo " - Select current month from $start_time until $end_time"
 			;;
-		y )     export start_time=`date +0101%y`
-			export end_time=`date +%m%d%y`
-			echo " - Select CURRENT YEAR from $start_time until $end_time"
+		y )	start_time=$(date +0101%y)
+			end_time=$(date +%m%d%y)
 			REPORT_NAME=Current_year
+			echo " - Select CURRENT YEAR from $start_time until $end_time"
 			;;
-		Y )     selectyear="$OPTARG"
-			export start_time=`date -d "01 jan $selectyear" +0101%y`
-			export end_time=`date -d "01 jan $selectyear next year" +0101%y`
-			echo " - Select the YEAR $selectyear from $start_time until $end_time"
-			REPORT_NAME=${start_time}_${end_time}
-			;;
-		w )     export start_time=`date -d 'last week' +%m%d%y`
-			export end_time=`date +%m%d%y`
-			echo " - Select last week from $start_time until $end_time"
+		w )	start_time=$(date -d 'last week' +%m%d%y)
+			end_time=$(date +%m%d%y)
 			REPORT_NAME=Last_week
+			echo " - Select last week from $start_time until $end_time"
 			;;
-		W )     export workdir=$OPTARG
+		m )	echo " - Select month $OPTARG"
+			select_month "1$OPTARG"
+			;;
+		Y )	if [[ ! "$OPTARG" =~ ^[0-9]{4}$ ]]
+			then
+				error "Invalid year: $OPTARG"
+			fi
+			start_time=$(date -d "$OPTARG-01-01" +%m%d%y)
+			# The report name contains the full year, also when the year has not yet ended
+			REPORT_NAME=${start_time}_$(date -d "$OPTARG-01-01 + 1 year" +%m%d%y)
+			set_end_time "$(date -d "$OPTARG-01-01 + 1 year" +%F)"
+			echo " - Select the YEAR $OPTARG from $start_time until $end_time"
+			;;
+		p )	partition="$OPTARG"
+			echo " - Print only accounting in Slurm partition $OPTARG"
+			;;
+		u )	username="${OPTARG%%,*}"	# Keep only the 1st username in a comma-separated list
+			echo " - Print only user $username"
+			;;
+		a | g )	if [[ "$option" == "g" ]]
+			then
+				echo "WARNING: Option -g is deprecated, please use -a account" >&2
+			fi
+			accountname="$OPTARG"
+			echo " - Print only jobs in Slurm account $OPTARG"
+			;;
+		G )	reportby="ACCOUNTS"
+			echo " - Print only accountwise summed accounting data"
+			;;
+		P )	reportby="PARENT ACCOUNTS"
+			echo " - Print only Parent account summed accounting data"
+			;;
+		W )	workdir="$OPTARG"
 			echo " - Print only accounting data for jobs with working directory $workdir"
 			;;
-		r )     export REPORT_PREFIX="$OPTARG"
+		r )	REPORT_PREFIX="$OPTARG"
 			echo " - Report prefix: $OPTARG"
 			;;
-		n )     export printheader=0
+		n )	printheader=0
 			;;
-		h|? ) usage
-			exit 1;;
-		* ) usage
-			exit 1;;
+		h )	usage
+			exit 0
+			;;
+		* )	usage
+			exit 1
+			;;
 	esac
 done
 shift $((OPTIND-1))
 
-# Check for default option and mutual exclusivity
-if (( CPUUSAGE + NODEUSAGE + TRESGPU == 0 ))
+#####################################################################################
+# Check the options
+
+if [[ -z "$reporttype" ]]
 then
-	# Select CPU accounting: The default option
-	export CPUUSAGE=1
-	export TRES="cpus"
-	SORTCOLUMN=4
+	reporttype=CPU
 	echo " - Print CPU usage (default option)"
-elif (( CPUUSAGE + NODEUSAGE + TRESGPU > 1 ))
-then
-	echo "ERROR: Options -C, -N, and -T are mutually exclusive. Please specify only one."
-	exit 1
 fi
 
-if (( CPUUSAGE > 0 ))
+if [[ "$reportby" != "USERS" && ( -n "$username" || -n "$accountname" ) ]]
 then
-	reporttype="CPU"
-elif (( NODEUSAGE > 0 ))
-then
-	reporttype="NODE"
-elif (( TRESGPU > 0 ))
-then
-	reporttype="GPU"
-else
-	echo "ERROR: No -C|-N|-T report type was chosen"
-	exit 1
+	error "Options -u and -a cannot be combined with -G or -P"
 fi
 
-#
-# Default period: last month 
-#
-# Test if either start_time or end_time are empty strings
-if [[ "$start_time" == "" || "$end_time" == "" ]]
+if [[ ! -f "$PARENTFILE" ]]
 then
-	MONTH=`date -d "last month" +%B`
-	YEAR=`date -d "last month" +%Y`
-	REPORT_NAME=${MONTH}_${YEAR}
-	start_time=`date -d "last month" +%m01%y`
-	end_time=`date -d "last month + 1 month" +%m01%y`
+	if [[ "$reportby" == "PARENT ACCOUNTS" ]]
+	then
+		error "Parent account file $PARENTFILE not found"
+	fi
+	echo "WARNING: Parent account file $PARENTFILE not found" >&2
+fi
+
+# The accounting period
+if [[ -z "$start_time" && -z "$end_time" ]]
+then
+	# Default period: last month
+	select_month "$(date +%Y-%m-01) - 1 month"
+elif [[ -z "$start_time" || -z "$end_time" ]]
+then
+	error "Both a start time (-s) and an end time (-e) must be specified"
+fi
+# Report name for -s/-e and -Y
+if [[ -z "$REPORT_NAME" ]]
+then
+	REPORT_NAME="${start_time}_${end_time}"
 fi
 
 # Check partition names
-if [[ "$partition" != "" ]]
+for p in ${partition//,/ }
+do
+	if [[ -z "$(sinfo -h -p "$p" -O PartitionName)" ]]
+	then
+		echo "Notice: Unknown partition name: $p"
+	fi
+done
+
+# Check the user and account names (a database error must not be reported as an unknown name)
+if [[ -n "$username" ]]
 then
-	for p in `echo $partition | sed 's/,/ /g'`
-	do
-		# echo "Check partition $p"
-		if [[ "`sinfo -h -p $p -O PartitionName`" == "" ]]
+	assoc=$(sacctmgr -p -n show assoc where users="$username") || db_error sacctmgr $?
+	[[ -n "$assoc" ]] || error "Unknown Slurm username $username"
+fi
+if [[ -n "$accountname" ]]
+then
+	assoc=$(sacctmgr -p -n show account where name="$accountname") || db_error sacctmgr $?
+	[[ -n "$assoc" ]] || error "Unknown Slurm account $accountname"
+fi
+
+case $reporttype in
+	CPU )	TRES="cpus" ;;
+	NODE )	TRES="node" ;;
+	GPU )	TRES="gpus" ;;
+esac
+
+#####################################################################################
+# Print the report heading
+
+REPORT="${REPORT_PREFIX}${REPORT_NAME}"
+
+# The report is first written to a temporary file, which is copied to the REPORT file at the end,
+# so that the REPORT file is not changed if any of the Slurm database commands fail.
+TMPREPORT=$(mktemp) || error "Cannot create a temporary file"
+trap 'rm -f "$TMPREPORT"' EXIT
+
+if (( printheader ))
+then
+	# Print a sreport header
+	# Change the date/time format for readability (formats in "man strftime")
+	SLURM_TIME_FORMAT="%d-%b-%Y_%R" sreport cluster utilization start="$start_time" end="$end_time" -t percent > "$TMPREPORT" ||
+		db_error sreport $?
+fi
+
+{
+	cat <<-EOF
+
+	$line
+
+	$reporttype usage report by $reportby
+
+	EOF
+	if [[ -n "$partition" ]]
+	then
+		echo " - Partition(s) selected: $partition"
+	fi
+	if [[ -n "$username" ]]
+	then
+		echo " - User name selected: $username"
+	fi
+	if [[ -n "$workdir" ]]
+	then
+		echo " - Print only accounting data for jobs with working directory $workdir"
+	fi
+	echo
+	if [[ "$reportby" == "USERS" ]]
+	then
+		echo "Usage sorted by top users:"
+		if [[ -n "$accountname" ]]
 		then
-			echo "Notice: Unknown partition name: $p"
+			echo "Account selected: $accountname"
 		fi
-	done
-fi
-
-# Test username
-if [[ "$username" != "" ]]
-then
-	if [[ "`sacctmgr -p -n show assoc where users=$username`" == "" ]]
-	then
-		echo "Error selecting Slurm username $username"
-		exit -1
-	fi
-fi
-# Test groupname
-if [[ "$groupname" != "" ]]
-then
-	getent group $groupname > /dev/null
-	if [[ "$?" -ne 0 ]]
-	then
-		echo "Error selecting UNIX groupname $groupname (it does not exist)"
-		exit -1
-	fi
-fi
-
-#####################################################################################
-#
-# Print a heading, and make selection for sacct report
-#
-# First report overall statistics including nicely formatted start/end date:
-# Change the date/time format in report header for readibility (formats in "man strftime")
-
-REPORT=${REPORT_PREFIX}${REPORT_NAME}
-export SLURM_TIME_FORMAT="%d-%b-%Y_%R"
-
-# Selections for sacct:
-selection=""
-
-# Print a report header
-
-if [[ $printheader -gt 0 ]]
-then
-	# Print a sreport header (overwrite any existing file)
-	sreport cluster utilization start=$start_time end=$end_time -t percent > $REPORT
-fi
-
-# Heading with a separating line and space
-cat <<EOF >> $REPORT
-
-$line
-
-$reporttype usage report by $reportby
-
+		cat <<EOF
+                                             Wallclock           Energy Average Average
+    Username      Account(parent)    #jobs   $TRES-hrs   Percent    kWh   #$TRES  q-hours    Full name
+    --------      ---------------  ------- -----------  ------- ------- ------- -------  ---------
 EOF
-
-# Selection of specific partitions
-if [[ "$partition" != "" ]]
-then
-	echo " - Partition(s) selected: $partition" >> $REPORT
-	selection="--partition $partition $selection"
-fi
-# Selection of users
-if [[ "$username" != "" ]]
-then
-	echo " - User name selected: $username" >> $REPORT
-	selection="--user $username $selection"
-else
-	# Select all users
-	selection="--allusers $selection"
-fi
-
-if [[ $ALLGROUPS -eq 0 ]]
-then
-	# -------------------------
-	# User statistics
-	# -------------------------
-	if [[ "$workdir" != "" ]]
-	then
-		echo " - Print only accounting data for jobs with working directory $workdir" >> $REPORT
-	fi
-	echo >> $REPORT
-	echo "Usage sorted by top users:" >> $REPORT
-	if [[ "$groupname" != "" ]]
-	then
-		echo "Group name selected: $groupname" >> $REPORT
-		selection="--group $groupname $selection"
-	fi
-	cat <<EOF >> $REPORT
-                                         Wallclock           Energy Average Average
-Username        Group(parent)    #jobs   $TRES-hrs   Percent    kWh   #$TRES  q-hours    Full name
---------        -------------  ------- -----------  ------- ------- ------- -------  ---------
-EOF
-else
-	# -------------------------
-	# Group statistics
-	# -------------------------
-	if [[ "$workdir" != "" ]]
-	then
-		echo " - Print only accounting data for jobs with working directory $workdir" >> $REPORT
-		echo >> $REPORT
-	fi
-	echo >> $REPORT
-	echo "Usage sorted by top groups:" >> $REPORT
-	cat <<EOF >> $REPORT
+	else
+		echo "Usage sorted by top accounts:"
+		cat <<EOF
                                 Wallclock           Energy  Average Average
-       Group(parent)    #jobs   $TRES-hrs   Percent     kWh  #$TRES   q-hours
-       -------------  ------- -----------  ------- -------  ------- -------
+     Account(parent)    #jobs   $TRES-hrs   Percent     kWh  #$TRES   q-hours
+     ---------------  ------- -----------  ------- -------  ------- -------
 EOF
-fi
+	fi
+} >> "$TMPREPORT"
 
 #####################################################################################
-#
 # Get and process Slurm accounting records
 
-# Get length of strings for sacct formatting
-if [[ "$usernamelength" != "" ]]
+# Selections for sacct
+selection=()
+if [[ -n "$partition" ]]
 then
-	ulen="%${#username}"
+	selection+=(--partition "$partition")
 fi
-if [[ "$groupnamelength" != "" ]]
+if [[ -n "$username" ]]
 then
-	glen="%${#groupname}"
-fi
-
-# Report time in seconds:
-export SLURM_TIME_FORMAT="%s"
-# Request job data
-export FORMAT="JobID,User${ulen},Group${glen},Partition,AllocNodes,AllocCPUS,AllocTRES,Submit,Eligible,Start,End,ElapsedRAW,CPUTimeRAW,State,ConsumedEnergyRaw,WorkDir"
-# Request job states: CAncelled, ReQueued, CompleteD, Failed, TimeOut, PReempted, Out_Of_Memory
-export STATE="ca,rq,cd,f,to,pr,oom"
-
-# Get Slurm individual job accounting records using the "sacct" command
-sacct $selection -np -X -S $start_time -E $end_time -o $FORMAT -s $STATE | awk -F"|" '
-BEGIN {
-	userselect=ENVIRON["username"]
-	groupselect=ENVIRON["groupname"]
-	ALLGROUPS=ENVIRON["ALLGROUPS"]
-	PARENTGROUPS=ENVIRON["PARENTGROUPS"]
-	PARENTFILE=ENVIRON["PARENTFILE"]
-	CPUUSAGE=ENVIRON["CPUUSAGE"]
-	NODEUSAGE=ENVIRON["NODEUSAGE"]
-	TRESGPU=ENVIRON["TRESGPU"]
-	workdir=ENVIRON["workdir"]
-	totaljobs=0
-	giga=1000000000
-	# Maximum possible node power (Watt)
-	maxpower = 20000
-	kWh=3600000	# 1 kilo-Watt-hour (kWh) is this many Joules
-	# First get the list of user full names from /etc/passwd lines
-	COMMAND="getent passwd"
-	while (COMMAND | getline ) {
-		split($0,b,":")		# Split password line into fields
-		fullname[b[1]] = b[5]	# Full name b[5] of this username (b[1])
-		# print b[1], fullname[b[1]]
-	}
-	close(COMMAND)
-	# Read parent accounts from PARENTFILE (/etc/slurm/accounts.conf)
-	COMMAND="cat " PARENTFILE
-	while (COMMAND | getline ) {
-		n = split($0,b,":")	# Split PARENTFILE line into fields
-		if (n >= 2) parentgroup[b[1]] = b[2]	
-	}
-}
-{
-	# Parse input data and make sanity checks
-	JobID	= $1		# JobID
-	user	= $2		# User name
-	group	= $3		# Group name
-	if (PARENTGROUPS == 1)
-		group = parentgroup[$3]	# Use Parent groups in stead of groups
-	part	= $4		# Slurm partition name for this job
-	allocnodes = $5		# Number of nodes allocated
-	alloccpus = $6		# Total number of CPUs allocated (>= allocnodes)
-	alloctres = $7		# TRES resources (GPUs etc.) allocated
-	# Usage of resources: cpus or nodes (TRES/GPU is below)
-	if (CPUUSAGE == 1)
-		usage = alloccpus
-	else if (NODEUSAGE == 1)
-		usage = allocnodes
-	else
-		usage = 0
-	submit	= $8		# submit time
-	eligible= $9		# eligible time
-	if (eligible == "Unknown") eligible = submit
-	start	= $10		# Job start time in epoch seconds
-	end	= $11		# Job end time in epoch seconds
-	if (start == "Unknown" || start == "None") start = end
-	wall	= end - start
-	elapsed	= $12		# Job elapsed CPU time in seconds
-	if (elapsed <= 0) next	# Skip jobs with zero elapsed time
-	cputime	= $13		# CPU time in seconds
-	state	= $14		# Job state
-	wait	= start - eligible
-	if (wait < 0) wait = 0	# Should not happen
-
-	#
-	# GPU accounting:
-	#
-	#   AllocTRES requires AccountingStorageTRES=gres/gpu in slurm.conf
-	#   Parse the alloctres field and look for gres/gpu=XX number of gpus field
-	#     Example: billing=4,cpu=2,gres/gpu:rtx3090=1,gres/gpu=1,mem=4000M,node=1
-	ngpus = 0	# The number of GPUs allocated
-	if (TRESGPU > 0 && alloctres != "" && split(alloctres, array, ",") > 0) {
-		for (i in array) {
-			if (gsub("gres/gpu=", "", array[i]) == 1)
-				ngpus = array[i]
-		}
-		delete array
-		if (ngpus == 0) next	# Skip jobs that used zero GPUs
-		# When TRESGPU > 0 we set "usage" to "ngpus" (the number of GPUs used)
-		# in stead of cpus or nodes:
-		usage = ngpus
-	}
-
-	# Total energy consumed by a job, in joules. 
-	# BEWARE: If multiple jobs share a node, we cannot assign an energy to each individual job but only the total energy!
-	# Therefore the energy usage may be accounted for multiple times!
-	joules	= $15
-	# Incorrect astronomically large joules numbers may occur, see https://support.schedmd.com/show_bug.cgi?id=20207
-	# The acct_gather_energy/ipmi issues were fixed in Slurm 24.11
-	if (joules == "" || joules > 10*giga) joules = 0
-	# Check sanity of joules: Must be less than elapsed*maxpower Watts
-	if (joules > elapsed * maxpower) joules = 0
-	jobworkdir	= $16	# Job working directory
-
-	# Cluster TOTAL accounting
-	totaljobs++
-	totalwait += wait
-	wallusagetotal += usage*wall
-	wallsecs += wall
-
-	# Check if this job matches selection criteria
-	if (userselect != "" && user != userselect) next
-	if (groupselect != "" && group != groupselect) next
-	if (workdir != "" && jobworkdir !~ workdir) next
-
-	# User accounting (a user may belong to several groups)
-	usernamegroup[user,group] = user
-	fullnamegroup[user,group] = fullname[user]
-	usergroup[user,group] = group
-	jobs[user,group]++
-	wallusagesum[user,group] += usage*wall
-	walltimesum[user,group] += wall
-	joulesused[user,group] += joules
-	waittime[user,group] += wait
-
-	# Group accounting
-	groupname[group]=group
-	group_jobs[group]++
-	group_wallusagesum[group] += usage*wall
-	group_walltimesum[group] += wall
-	group_waittime[group] += wait
-	groupjoulesused[group] += joules
-	totaljoules += joules
-} END {
-	# Some average values
-	if (totaljobs > 0)
-		totalwaitaverage = totalwait/totaljobs
-	else
-		totalwaitaverage = 0
-	if (wallsecs > 0) {
-		wallusageaverage = wallusagetotal/wallsecs
-	} else {
-		wallusageaverage = 0
-	}
-	# Usage in hours
-	wallusagehours = wallusagetotal / 3600
-	wallhours = wallsecs / 3600
-
-	if (ALLGROUPS == 0) {
-		#
-		# Per-user accounting
-		# -------------------
-		format = "%8.8s %20.20s %8d  %10.1f  %7.2f %7.0f %7.2f %7.2f  %s\n"
-		groupjobs = 0
-		grouphours = 0
-		groupjoules = 0
-		for (ug in usernamegroup) {
-			if (length(groupselect) > 0 && usergroup[ug] != groupselect) continue
-			if (wallusagetotal > 0 && jobs[ug] > 0 && walltimesum[ug] > 0)
-				w1 = wallusagesum[ug]
-				w2 = wallusagetotal
-				group = usergroup[ug]
-				parent = parentgroup[group]	# Parent account
-				group = group "(" parent ")"	# Append (parent)
-				printf(format, usernamegroup[ug], group,
-					jobs[ug], w1/3600, 100*w1/w2, joulesused[ug]/kWh,
-					w1/walltimesum[ug], waittime[ug]/jobs[ug]/3600, fullnamegroup[ug])
-			groupjobs += jobs[ug]
-			groupusagehours += wallusagesum[ug]/3600
-			grouphours += walltimesum[ug]/3600
-			groupwait += waittime[ug]
-			groupjoules += groupjoulesused[ug]
-			usercount++
-		}
-		# Print out total usage
-		totalusers = "Number of users: " usercount
-		avg = wallusageaverage
-		wtot = wallusagehours
-		g = groupusagehours
-		printf(format, "TOTAL", "(All)", totaljobs, wtot, 100, totaljoules/kWh,
-			avg, totalwaitaverage/3600, totalusers)
-		# Print out group usage
-		if (length(groupselect) > 0 && groupjobs > 0 && wtot > 0 && grouphours > 0 && groupjobs > 0)
-			printf(format, "GROUP", groupselect, groupjobs, g,
-				100*g/wtot, groupjoules/kWh,
-				g/grouphours, groupwait/groupjobs/3600, "")
-	} else {
-		#
-		# Per-group accounting
-		# --------------------
-		format = "%20s %8d  %10.1f  %7.2f %7.0f  %7.2f %7.2f\n"
-		# Sort arrays by element values:
-		# https://www.gnu.org/software/gawk/manual/html_node/Controlling-Scanning.html
-		PROCINFO["sorted_in"] = "@ind_num_desc"
-
-		for (group in groupname) {
-			grname = groupname[group]
-			grandparent = parentgroup[group]	# Grandparent account
-			grname = grname "(" grandparent ")"	# Append (grandparent)
-			w1 = group_wallusagesum[group]
-			w2 = wallusagetotal
-			if (group_jobs[group] > 0 && group_walltimesum[group] > 0)
-				printf(format, grname,
-					group_jobs[group], w1/3600, 100*w1/w2, groupjoulesused[group]/kWh,
-					w1/group_walltimesum[group], group_waittime[group]/group_jobs[group]/3600)
-		}
-		avg = wallusageaverage
-		wtot = wallusagehours
-		printf(format, "TOTAL", totaljobs, wtot, 100, totaljoules/kWh, avg, totalwaitaverage/3600)
-	}
-} ' | env LC_ALL=C sort -r -n -k $SORTCOLUMN -k 3 -k 1d >> $REPORT
-
-# The sort command sorts number of running procs in descending order
-# on keys $SORTCOLUMN and 3, and alphabetical sort on key 1
-# The LC_ALL=C ensures that Upper case is sorted before lower case.
-
-if [[ $printheader -gt 0 ]]
-then
-        echo "Report generated to file $REPORT"
+	selection+=(--user "$username")
 else
-        echo "Report appended to file $REPORT"
+	selection+=(--allusers)
+fi
+if [[ -n "$accountname" ]]
+then
+	selection+=(--accounts "$accountname")
 fi
 
-exit 0
+# Request job data (times in epoch seconds) and job states:
+# CAncelled, ReQueued, CompleteD, Failed, TimeOut, PReempted, Out_Of_Memory
+FORMAT="User,Account,AllocNodes,AllocCPUS,AllocTRES,Submit,Eligible,Start,End,ElapsedRAW,ConsumedEnergyRaw,WorkDir"
+STATE="ca,rq,cd,f,to,pr,oom"
+
+# Get Slurm individual job accounting records using the "sacct" command,
+# and sum them up per user or per account with awk.
+# The output lines are sorted on column 4 in descending numerical order, then on column 3,
+# and finally alphabetically on column 1.  Column 4 is usage-hours for users and percent for accounts.
+# LC_ALL=C ensures that upper case is sorted before lower case.
+SLURM_TIME_FORMAT="%s" sacct "${selection[@]}" -np -X -S "$start_time" -E "$end_time" -o "$FORMAT" -s "$STATE" |
+awk -F"|" -v reporttype="$reporttype" -v reportby="$reportby" -v userselect="$username" \
+	-v accountselect="$accountname" -v workdir="$workdir" -v parentfile="$PARENTFILE" '
+
+# Return a/b, or 0 if b is 0
+function div(a, b)
+{
+	return (b != 0) ? a/b : 0
+}
+
+# Return the full name of a user from the passwd database
+# Note: awk has no local variables, so cmd, line and field are declared as extra
+# function parameters (by awk convention after extra spaces), which callers omit.
+function fullname(user,    cmd, line, field)
+{
+	if (!(user in fullnames)) {
+		fullnames[user] = ""
+		if (user != "") {
+			cmd = "getent passwd " user
+			if ((cmd | getline line) > 0) {
+				split(line, field, ":")
+				fullnames[user] = field[5]
+			}
+			close(cmd)
+		}
+	}
+	return fullnames[user]
+}
+
+BEGIN {
+	maxpower = 20000	# Maximum possible power per node (Watt)
+	kWh = 3600000		# 1 kilo-Watt-hour (kWh) is 3600000 Joules (J)
+
+	# Read the Slurm accounts and their parent accounts from the PARENTFILE
+	# (lines of the form account:parent:...)
+	while ((getline line < parentfile) > 0) {
+		if (split(line, field, ":") >= 2)
+			parentaccount[field[1]] = field[2]
+	}
+	close(parentfile)
+}
+
+{
+	user		= $1	# User name
+	account		= $2	# Slurm account name
+	allocnodes	= $3	# Number of nodes allocated
+	alloccpus	= $4	# Number of CPUs allocated
+	alloctres	= $5	# TRES allocated, like: billing=4,cpu=2,gres/gpu:rtx3090=1,gres/gpu=1,mem=4000M,node=1
+	submit		= $6	# Submit time
+	eligible	= $7	# Eligible time
+	start		= $8	# Start time
+	end		= $9	# End time
+	elapsed		= $10	# Elapsed time in seconds
+	joules		= $11	# Energy consumed by the job
+	jobworkdir	= $12	# Job working directory
+
+	if (elapsed <= 0) next	# Skip jobs with zero elapsed time
+
+
+	# The number of resources used: CPUs, nodes or GPUs
+	if (reporttype == "CPU")
+		usage = alloccpus
+	else if (reporttype == "NODE")
+		usage = allocnodes
+	else {
+		# AllocTRES contains gres/gpu=N if AccountingStorageTRES=gres/gpu in slurm.conf
+		usage = 0
+		n = split(alloctres, tres, ",")
+		for (i = 1; i <= n; i++)
+			if (tres[i] ~ /^gres\/gpu=/)
+				usage = substr(tres[i], length("gres/gpu=") + 1) + 0
+		if (usage == 0) next	# Skip jobs without GPUs
+	}
+
+	if (eligible == "Unknown") eligible = submit
+	if (start == "Unknown" || start == "None") start = end
+	wall = end - start		# Wall-clock time in seconds
+	usagetime = usage * wall	# Resource time, like CPU-seconds
+	wait = start - eligible		# Time waiting in the queue
+	if (wait < 0) wait = 0		# Should not happen
+
+	# BEWARE: If multiple jobs share a node, we cannot assign an energy to each individual job
+	# but only the total energy!  Therefore the energy usage may be accounted for multiple times!
+	# Incorrect astronomically large values may occur, see https://support.schedmd.com/show_bug.cgi?id=20207
+	# (the acct_gather_energy/ipmi issues were fixed in Slurm 24.11), so discard any value
+	# which corresponds to more than maxpower Watts per node.
+	if (joules == "" || joules > elapsed * allocnodes * maxpower) joules = 0
+
+	# Cluster totals of all jobs
+	totaljobs++
+	totalusagetime += usagetime
+	totalwall += wall
+	totalwait += wait
+	totaljoules += joules
+
+	# Select jobs
+	if (userselect != "" && user != userselect) next
+	if (accountselect != "" && account != accountselect) next
+	if (workdir != "" && index(jobworkdir, workdir) == 0) next
+
+	# Totals of the selected jobs
+	seljobs++
+	selusagetime += usagetime
+	selwall += wall
+	selwait += wait
+	seljoules += joules
+
+	# Sums per user and account (a user may run jobs in several accounts), or per account
+	if (reportby == "PARENT ACCOUNTS") account = parentaccount[account]
+	if (reportby == "USERS")
+		key = user SUBSEP account
+	else
+		key = account
+	jobs[key]++
+	usagetimesum[key] += usagetime
+	wallsum[key] += wall
+	waitsum[key] += wait
+	joulessum[key] += joules
+}
+
+END {
+	if (reportby == "USERS") {
+		format = "%12s %20s %8d  %10.1f  %7.2f %7.0f %7.2f %7.2f  %s\n"
+		for (key in jobs) {
+			if (wallsum[key] == 0) continue
+			split(key, k, SUBSEP)
+			user = k[1]
+			account = k[2]
+			printf(format, user, account "(" parentaccount[account] ")",
+				jobs[key], usagetimesum[key]/3600, div(100*usagetimesum[key], totalusagetime),
+				joulessum[key]/kWh, div(usagetimesum[key], wallsum[key]),
+				waitsum[key]/jobs[key]/3600, fullname(user))
+			if (!(user in users)) {
+				users[user] = 1
+				nusers++
+			}
+		}
+		printf(format, "TOTAL", "(All)",
+			totaljobs, totalusagetime/3600, 100,
+			totaljoules/kWh, div(totalusagetime, totalwall),
+			div(totalwait, totaljobs)/3600, "Number of users: " (nusers + 0))
+		if (accountselect != "" && seljobs > 0)
+			printf(format, "ACCOUNT", accountselect,
+				seljobs, selusagetime/3600, div(100*selusagetime, totalusagetime),
+				seljoules/kWh, div(selusagetime, selwall),
+				selwait/seljobs/3600, "")
+	} else {
+		format = "%20s %8d  %10.1f  %7.2f %7.0f  %7.2f %7.2f\n"
+		for (account in jobs) {
+			if (wallsum[account] == 0) continue
+			printf(format, account "(" parentaccount[account] ")",
+				jobs[account], usagetimesum[account]/3600, div(100*usagetimesum[account], totalusagetime),
+				joulessum[account]/kWh, div(usagetimesum[account], wallsum[account]),
+				waitsum[account]/jobs[account]/3600)
+		}
+		printf(format, "TOTAL",
+			totaljobs, totalusagetime/3600, 100,
+			totaljoules/kWh, div(totalusagetime, totalwall),
+			div(totalwait, totaljobs)/3600)
+	}
+} ' | LC_ALL=C sort -r -n -k 4 -k 3 -k 1d >> "$TMPREPORT"
+status=("${PIPESTATUS[@]}")
+if (( status[0] != 0 ))
+then
+	db_error sacct "${status[0]}"
+elif (( status[1] != 0 || status[2] != 0 ))
+then
+	error "Processing the sacct records failed (exit codes awk=${status[1]}, sort=${status[2]})"
+fi
+
+# Warn if sacct found no jobs although sreport shows that the cluster was in use.
+# This may happen if this host is not allowed to read the jobs of other users from the
+# Slurm database: then sacct returns no jobs without reporting an error.
+# Only check reports of all CPU or NODE usage, because zero jobs may be correct
+# for a selected partition, user, account or workdir, or for GPU usage.
+totaljobs=$(awk '$1 == "TOTAL" {print ($2 == "(All)") ? $3 : $2}' "$TMPREPORT")
+if [[ "$totaljobs" == 0 && "$reporttype" != "GPU" && -z "$partition$username$accountname$workdir" ]]
+then
+	allocated=$(sreport -n -P cluster utilization start="$start_time" end="$end_time" -t minutes format=Allocated) ||
+		db_error sreport $?
+	if (( ${allocated:-0} > 0 ))
+	then
+		warning="WARNING: sacct found no jobs, but sreport shows $allocated allocated CPU-minutes in the cluster during this period. Is this host allowed to read the jobs of all users from the Slurm database?"
+		echo "$warning" >&2
+		printf "\n%s\n" "$warning" >> "$TMPREPORT"
+	fi
+fi
+
+# All Slurm database commands succeeded: Write the REPORT file
+if (( printheader ))
+then
+	# Overwrite any existing file
+	cat "$TMPREPORT" > "$REPORT" || error "Cannot write the report file $REPORT"
+	echo "Report generated to file $REPORT"
+else
+	cat "$TMPREPORT" >> "$REPORT" || error "Cannot write the report file $REPORT"
+	echo "Report appended to file $REPORT"
+fi
