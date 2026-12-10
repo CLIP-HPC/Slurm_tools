@@ -85,25 +85,27 @@ Run the script as a normal user, since ```job_submit.lua``` does not check jobs 
 ```
 ./test_job_submit.sh        # Run all batch job tests
 ./test_job_submit.sh -l     # Only list the partitions and check them against job_submit.lua (no jobs are submitted)
-./test_job_submit.sh -i     # Also test interactive jobs with salloc/srun (may allocate nodes briefly)
+./test_job_submit.sh -i     # Also test interactive jobs with salloc (may allocate nodes briefly)
 ./test_job_submit.sh -v     # Verbose: show the plugin's messages for every test
 ./test_job_submit.sh -h     # Help
 ```
 
+* On CBE.next the script tests the CBE policies of ```job_submit.lua```: the QOS ```<partition>_<qos>```,
+  the interactive QOS and reservations, GPU requests in the GPU partition, and the memory rules
+  (```--mem=0```, ```--exclusive```, the floor in the high-memory partition and the hint to use it).
 * The partition names are taken from ```scontrol show partitions``` and matched against the patterns
   in the ```partitions``` table of ```job_submit.lua``` (next to the script, or ```/etc/slurm/job_submit.lua```, or ```-f file```).
-  The ```-l``` option also verifies that every partition is listed in the table,
-  and that ```numcores``` and ```num_gpus``` match the nodes reported by ```sinfo```.
-* For each kind of test the script selects a partition which is UP and usable by your account
-  (```AllowAccounts``` is hierarchical, so a parent account includes its subaccounts).
+  The policy settings (memory floors, QOS names, reservations) are read from the same file.
+  The ```-l``` option also verifies that ```has_gpus``` matches the nodes reported by ```sinfo```.
+* For each kind of test the script selects a partition which is UP.
   The choices may be overridden by environment variables, for example:
   ```
-  ACCOUNT=camdvip P_GPU=a100el9 ./test_job_submit.sh
+  ACCOUNT=myaccount P_GPU=g ./test_job_submit.sh
   ```
-  Variables: ```ACCOUNT P_CPU P_WHOLE P_BIG P_BIGMEM P_GPU P_GPU2 GPU_TYPE BIGMEM_PATTERN BIGMEM_MIN_MEM INTERACTIVE_MAX_TIME```.
+  Variables: ```ACCOUNT P_CPU P_HIGHMEM P_GPU GPU_TYPE```.
   Tests are skipped if no suitable partition is available.
 * Each test is numbered as ```[N]```, and its job name is ```test_job_submit_N```.
-  Every rejected job logs an **expected** ```BAD:``` line in ```slurmctld.log``` with this job name, for example:
+  Most rejected jobs log an **expected** ```BAD:``` line in ```slurmctld.log``` with this job name, for example:
   ```
   lua: slurm_job_submit: user aaaa(UID=245729) account=camdvip job_name=test_job_submit_40 BAD: argc=12 is too large
   ```

@@ -349,17 +349,22 @@ function check_big_memory (job_desc, part_list, submit_uid, log_prefix)
 	end
 	-- Note: With Lua 5.1.4 (CentOS 7) printing a nil value generates an error (fixed in 5.3.4),
 	-- so we need to check carefully for any nil values (see bug 19564)
+	-- Memory sizes are printed with %.0f: Lua 5.3 prints floats with %s as "1775.0", and %d fails for non-integer values
 	if job_desc.min_mem_per_node ~= nil and job_desc.min_mem_per_node < min_mem_per_node then
-		slurm.log_user("Big-memory partition %s requires jobs to specify a memory per node of at least %d MB",
+		slurm.log_info("%s: user %s %s Memory per node %.0f MB is too small for partition %s",
+			log_prefix, userinfo, badstring, job_desc.min_mem_per_node, part)
+		slurm.log_user("Big-memory partition %s requires jobs to specify a memory per node of at least %.0f MB",
 			part, min_mem_per_node)
-		slurm.log_user("Your job requested %s MB", job_desc.min_mem_per_node)
+		slurm.log_user("Your job requested %.0f MB", job_desc.min_mem_per_node)
 		slurm.log_user("See the Wiki page %s", usage_page)
 		return slurm.ESLURM_INVALID_TASK_MEMORY
 	end
 	if job_desc.min_mem_per_cpu ~= nil and job_desc.min_mem_per_cpu < min_mem_per_cpu then
-		slurm.log_user("Big-memory partition %s requires jobs to specify a memory per cpu of at least %d MB",
-			part, min_mem_per_cpu)
-		slurm.log_user("Your job requested %s MB", job_desc.min_mem_per_cpu)
+		slurm.log_info("%s: user %s %s Memory per cpu %.0f MB is too small for partition %s",
+			log_prefix, userinfo, badstring, job_desc.min_mem_per_cpu, part)
+		slurm.log_user("Big-memory partition %s requires jobs to specify a memory per cpu of at least %.0f MB",
+			part, math.ceil(min_mem_per_cpu))
+		slurm.log_user("Your job requested %.0f MB", job_desc.min_mem_per_cpu)
 		slurm.log_user("See the Wiki page %s", usage_page)
 		return slurm.ESLURM_INVALID_TASK_MEMORY
 	end
@@ -391,7 +396,7 @@ function check_memory (job_desc, part_list, submit_uid, log_prefix)
 		return slurm.SUCCESS
 	end
 
-	slurm.log_user("WARNING: Job requested a high memory/core ratio (%s MB/core). Consider submitting to the 'm' partition for faster scheduling and better resource utilization!", mem_per_core)
+	slurm.log_user("WARNING: Job requested a high memory/core ratio (%.0f MB/core). Consider submitting to the 'm' partition for faster scheduling and better resource utilization!", mem_per_core)
 	return slurm.SUCCESS
 end
 
@@ -399,14 +404,22 @@ end
 function forbid_memory_eq_0 (job_desc, part_list, submit_uid, log_prefix)
 	local checklist = {
 		{ name="--mem",		value=job_desc.min_mem_per_node },
-		{ name="--mem-per-cpu",	value=job_desc.min_mem_per_cpu },
-		{ name="--mem-per-gpu",	value=job_desc.min_mem_per_gpu }
+		{ name="--mem-per-cpu",	value=job_desc.min_mem_per_cpu }
 	}
+	-- There is no job_desc.min_mem_per_gpu field: --mem-per-gpu=N is stored in
+	-- job_desc.mem_per_tres as a string such as "gres/gpu:N"
+	if job_desc.mem_per_tres ~= nil then
+		for item in string.gmatch(job_desc.mem_per_tres, "[^,]+") do
+			if string.find(item, "gpu", 1, true) and string.find(item, ":0$") then
+				table.insert(checklist, { name="--mem-per-gpu", value=0 })
+			end
+		end
+	end
 	for i, check in ipairs(checklist) do
 		if check.value ~= nil and check.value == 0 then
 			slurm.log_info("%s: user %s %s Memory %s=0 is not allowed",
 				log_prefix, userinfo, badstring, check.name)
-			slurm.log_user("Specifing ALL memory with %s=0 is not allowed", check.name)
+			slurm.log_user("Specifying ALL memory with %s=0 is not allowed", check.name)
 			slurm.log_user(script_error)
 			return slurm.ESLURM_INVALID_TASK_MEMORY
 		end
@@ -562,18 +575,19 @@ function set_interactive (job_desc, part_list, submit_uid, log_prefix)
 end
 
 -- Sets a global string "userinfo" containing user, account and job information for this job
+-- (a fresh value for every job, so that information from a previous job is never reused)
 function get_userinfo (job_desc, part_list, submit_uid)
-	if job_desc.account ~= nil then
-		userinfo = string.format("%s(UID=%u) account=%s job_name=%s",
-			job_desc.user_name, submit_uid, job_desc.account, job_desc.name)
-	elseif job_desc.name ~= nil then
-		-- The job's account is the user's default account
-		userinfo = string.format("%s(UID=%u) job_name=%s",
-			job_desc.user_name, submit_uid, job_desc.name)
-	elseif submit_uid ~= nil then
-		userinfo = string.format("%s(UID=%u) job_name=(nil)",
-			job_desc.user_name, submit_uid)
+	-- Note: Numbers from Slurm are floats, which Lua 5.3 tostring() prints as "1234.0", so we use %.0f
+	local uid = "nil"
+	if submit_uid ~= nil then
+		uid = string.format("%.0f", submit_uid)
 	end
+	userinfo = string.format("%s(UID=%s)", tostring(job_desc.user_name), uid)
+	if job_desc.account ~= nil then
+		-- Otherwise the job's account is the user's default account
+		userinfo = userinfo .. " account=" .. job_desc.account
+	end
+	userinfo = userinfo .. " job_name=" .. tostring(job_desc.name)
 	return slurm.SUCCESS
 end
 

@@ -16,8 +16,11 @@ slurm = {
 	ESLURM_INVALID_GRES = 2072,
 	ESLURM_USER_ID_MISSING = 2022,
 }
-local messages = {}
-function slurm.log_info (fmt, ...) end
+local messages, log_lines = {}, {}
+-- Format the log lines as slurmctld does, so that a bad format string fails the tests
+function slurm.log_info (fmt, ...)
+	table.insert(log_lines, string.format(fmt, ...))
+end
 function slurm.log_user (fmt, ...)
 	table.insert(messages, string.format(fmt, ...))
 end
@@ -92,6 +95,44 @@ check("OOD RStudio on m with 64G is rejected",
 	job{ partition = "m", alloc_node = "cbe-ood-1", min_mem_per_node = 64 * G }, MEM)
 check("salloc on m with 128G is accepted",
 	job{ partition = "m", script = "", min_mem_per_node = 128 * G }, OK, { qos = "interactive" })
+
+check("salloc on m with 512M per CPU is rejected (floor of 819.2 MB per CPU is not an integer)",
+	job{ partition = "m", script = "", min_mem_per_cpu = 512 }, MEM)
+
+-- Messages print memory sizes as integers, and rejected jobs log a BAD: line
+local function output (name, j, lines, pattern)
+	count = count + 1
+	messages, log_lines = {}, {}
+	slurm_job_submit(j, part_list, 1000)
+	for i, line in ipairs(lines()) do
+		if line:find(pattern) then
+			print("ok   " .. name)
+			return
+		end
+	end
+	failures = failures + 1
+	print(string.format("FAIL %s: no line matches %s", name, pattern))
+end
+local function user_messages () return messages end
+local function log_messages () return log_lines end
+output("batch on m with 32G prints the request as an integer",
+	job{ partition = "m", min_mem_per_node = 32.0 * G }, user_messages, "requested 32768 MB$")
+output("batch on m with 32G logs a BAD: line",
+	job{ partition = "m", min_mem_per_node = 32 * G }, log_messages, "BAD: Memory per node 32768 MB is too small")
+output("batch on m with 512M per CPU logs a BAD: line",
+	job{ partition = "m", min_mem_per_cpu = 512 }, log_messages, "BAD: Memory per cpu 512 MB is too small")
+output("log lines show the UID as an integer and the job name",
+	job{ partition = "m", name = "myjob" }, log_messages, "user tester%(UID=1000%) job_name=myjob BAD:")
+output("log lines of a job without a name do not reuse the previous job name",
+	job{ partition = "m" }, log_messages, "user tester%(UID=1000%) job_name=nil BAD:")
+
+-- --mem-per-gpu=0 is stored in mem_per_tres
+check("--mem-per-gpu=0 is rejected",
+	job{ partition = "g", tres_per_job = "gres/gpu:1", mem_per_tres = "gres/gpu:0" }, MEM)
+check("--mem-per-gpu=16G is accepted",
+	job{ partition = "g", tres_per_job = "gres/gpu:1", mem_per_tres = "gres/gpu:16384" }, OK)
+check("--exclusive with --mem-per-gpu=0 is still rejected",
+	job{ partition = "g", shared = 0, tres_per_job = "gres/gpu:1", mem_per_tres = "gres/gpu:0" }, MEM)
 
 -- Partition c: suggest m only when the job requests at least the m memory floor
 local SUGGESTS_M, NO_SUGGESTION = "suggests m", "no suggestion"
