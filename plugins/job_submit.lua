@@ -243,7 +243,7 @@ end
 -- Do not allow too long argument strings:
 -- Very long strings might potentially cause Slurm to crash due to a database issue!
 function check_arg_list (job_desc, part_list, submit_uid, log_prefix)
-	local maxargc=10	-- Maximum number of job script arguments
+	local maxargc=50	-- Maximum number of job script arguments (CBE: raised from 10, COPS-311)
 	local maxarglen=1024	-- Maximum length of job script arguments, should be less than 1000000
 	if job_desc.argc == 1 then
 		return slurm.SUCCESS

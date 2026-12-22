@@ -99,6 +99,20 @@ check("salloc on m with 128G is accepted",
 check("salloc on m with 512M per CPU is rejected (floor of 819.2 MB per CPU is not an integer)",
 	job{ partition = "m", script = "", min_mem_per_cpu = 512 }, MEM)
 
+-- Job script arguments: at most 50 (COPS-311) and 1,024 characters in total
+local function args (n, len)
+	local argv = { [0] = "job.sh" }
+	for i = 1, n do
+		argv[i] = string.rep("a", (len or 2) - 1)
+	end
+	return { argc = n + 1, argv = argv }
+end
+local TOO_LONG = slurm.ESLURM_PATHNAME_TOO_LONG
+check("50 script arguments are accepted", job(args(50)), OK)
+check("51 script arguments are rejected", job(args(51)), TOO_LONG)
+check("script arguments of 1,024 characters are accepted", job(args(1, 1024)), OK)
+check("script arguments of 1,025 characters are rejected", job(args(1, 1025)), TOO_LONG)
+
 -- Messages print memory sizes as integers, and rejected jobs log a BAD: line
 local function output (name, j, lines, pattern)
 	count = count + 1
